@@ -30,6 +30,15 @@ $download.ExitCode
 
 从 sherpa-onnx 的发行资源下载 [SenseVoice int8 模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2) 和 [Silero VAD](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx)。SenseVoice 解压后将 `model.int8.onnx` 和 `tokens.txt` 放在 `sense-voice/` 下。保留原模型的许可说明。
 
+## 腾讯云识别
+
+在「语音识别 → 识别引擎」选择腾讯云语音识别后，每个语音片段会提交到腾讯云的[一句话识别](https://cloud.tencent.com/document/api/1093/35646)接口，本机只保留 Silero VAD 分段，不下载 SenseVoice 权重。
+
+- 在腾讯云控制台开通语音识别，并在「访问管理 → API 密钥」创建 SecretId 和 SecretKey，填入 NowSub！的设置页。设置页只保存密钥，不回显明文。
+- 支持自动、中文、日语、粤语、英语和韩语；自动模式使用中文普通话引擎。单次音频上限 60 秒，NowSub！的断句上限默认 30 秒。
+- 每月有 5000 次免费调用额度，超出后按腾讯云当期价格计费；识别失败不计数。具体额度与价格以腾讯云控制台为准。
+- 密钥保存在本机状态目录的 `nowsub.json`。切换到云端引擎前请自行评估音频离开本机的隐私影响。
+
 ## 实时翻译
 
 在「实时翻译」中按方向安装模型。可同时启用多个方向，程序按原文语种选择翻译器。翻译模型与识别模型使用同一个下载器。发布包不携带模型。

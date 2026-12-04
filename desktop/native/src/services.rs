@@ -19,6 +19,39 @@ use nowsub_state::log;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub type Reporter = Arc<dyn Fn(&'static str) + Send + Sync>;
 
+pub const RECOGNIZER_KEY: &str = "recognizer";
+pub const TENCENT_SECRET_ID_KEY: &str = "tencent-secret-id";
+pub const TENCENT_SECRET_KEY_KEY: &str = "tencent-secret-key";
+
+pub fn recognizer_engine(state: &Path) -> String {
+    match nowsub_state::get(state, RECOGNIZER_KEY)
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .as_deref()
+    {
+        Some("tencent") => "tencent".to_owned(),
+        _ => "sensevoice".to_owned(),
+    }
+}
+
+/// 设置页保存的密钥优先，环境变量作为开发时的后备。
+pub fn tencent_credentials(state: &Path) -> (Option<String>, Option<String>) {
+    let read = |key: &str, env: &str| {
+        nowsub_state::get(state, key)
+            .and_then(|value| value.as_str().map(|value| value.trim().to_owned()))
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::var(env)
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+            })
+    };
+    (
+        read(TENCENT_SECRET_ID_KEY, "NOWSUB_TENCENT_SECRET_ID"),
+        read(TENCENT_SECRET_KEY_KEY, "NOWSUB_TENCENT_SECRET_KEY"),
+    )
+}
+
 #[derive(Clone)]
 pub struct Paths {
     pub runtime: PathBuf,
@@ -150,9 +183,21 @@ impl Services {
             }
         });
     }
+    /// 切换识别引擎时先停掉旧服务，再按新设置启动。
+    pub fn restart_core(
+        self: &Arc<Self>,
+        complete: impl FnOnce(Result<u16>) + Send + 'static,
+    ) {
+        {
+            let mut core = self.core.lock().unwrap();
+            stop(&mut core);
+        }
+        self.start_core(complete);
+    }
     fn launch_core(&self) -> Result<Option<ChildStdout>> {
         let program = std::env::current_exe()?;
-        let models = models::recognition();
+        let engine = recognizer_engine(&self.paths.state);
+        let models = models::recognition_for(&engine);
         if !download::present_cached(&self.paths.state, &models) {
             (self.report)("recognitionPreparing");
             download::run_cached(
@@ -183,11 +228,28 @@ impl Services {
                 "1",
                 "--port",
                 &self.port.to_string(),
-            ])
-            .arg("--model")
-            .arg(model_filename("sense-voice/model.int8.onnx")?)
-            .arg("--tokens")
-            .arg(model_filename("sense-voice/tokens.txt")?)
+            ]);
+        if engine == "tencent" {
+            ensure!(
+                self.paths.runtime.join("modules/tencent.asr.nowsub").is_file(),
+                "缺少腾讯云识别组件"
+            );
+            let (secret_id, secret_key) = tencent_credentials(&self.paths.state);
+            let secret_id = secret_id.context("请先在设置中填写腾讯云 SecretId")?;
+            let secret_key = secret_key.context("请先在设置中填写腾讯云 SecretKey")?;
+            command
+                .arg("--recognizer")
+                .arg("tencent")
+                .env("NOWSUB_TENCENT_SECRET_ID", secret_id)
+                .env("NOWSUB_TENCENT_SECRET_KEY", secret_key);
+        } else {
+            command
+                .arg("--model")
+                .arg(model_filename("sense-voice/model.int8.onnx")?)
+                .arg("--tokens")
+                .arg(model_filename("sense-voice/tokens.txt")?);
+        }
+        command
             .arg("--vad-model")
             .arg(model_filename("silero_vad.onnx")?)
             .arg("--runtime")

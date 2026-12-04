@@ -139,6 +139,63 @@ export function mountSettings(host) {
   const languages = document.querySelector('#languages');
   const languageMenu = languages.querySelector('select');
   const languageTabs = [...languages.querySelectorAll('input[name="language"]')];
+  const recognitionEngineRow = document.querySelector('#recognition-engine');
+  const recognitionEngineMenu = recognitionEngineRow.querySelector('select');
+  const recognitionEngineHint = document.querySelector('#recognition-engine-hint');
+  const tencentRow = document.querySelector('#tencent-credentials');
+  const tencentSecretId = document.querySelector('#tencent-secret-id');
+  const tencentSecretKey = document.querySelector('#tencent-secret-key');
+  const tencentSave = document.querySelector('#tencent-save');
+  const tencentStatus = document.querySelector('#tencent-status');
+  let recognitionState = { engine: 'sensevoice', tencentAvailable: false, tencentConfigured: false };
+
+  function renderRecognition() {
+    const local = new Option(t('engineSensevoice', 'SenseVoice Small（本机）'), 'sensevoice');
+    const tencent = new Option(t('engineTencent', '腾讯云语音识别（云端）'), 'tencent');
+    tencent.disabled = !recognitionState.tencentAvailable;
+    recognitionEngineMenu.replaceChildren(local, tencent);
+    recognitionEngineMenu.value = recognitionState.engine;
+    recognitionEngineHint.textContent = recognitionState.engine === 'tencent'
+      ? t('engineTencentHint', '云端识别，每月 5000 次免费额度，超量后由腾讯云计费。')
+      : t('engineLocalHint', '本机离线识别，免费、无需网络。');
+    tencentRow.hidden = !recognitionState.tencentAvailable;
+    tencentStatus.textContent = recognitionState.tencentConfigured
+      ? t('tencentConfigured', '已配置') : t('tencentNotConfigured', '未配置');
+  }
+
+  recognitionEngineMenu.addEventListener('change', async () => {
+    const previous = recognitionState.engine;
+    const value = recognitionEngineMenu.value;
+    if (value === 'tencent' && !recognitionState.tencentConfigured) {
+      recognitionEngineMenu.value = previous;
+      tencentSecretId.focus();
+      return;
+    }
+    recognitionEngineMenu.disabled = true;
+    const applied = await call('setRecognizer', value);
+    recognitionEngineMenu.disabled = false;
+    if (applied !== value) {
+      recognitionEngineMenu.value = previous;
+      renderRecognition();
+    }
+  });
+
+  tencentSave.addEventListener('click', async () => {
+    const secretId = tencentSecretId.value.trim();
+    const secretKey = tencentSecretKey.value.trim();
+    if (!secretId || !secretKey) {
+      tencentSecretId.focus();
+      return;
+    }
+    tencentSave.disabled = true;
+    const saved = await call('setTencentCredentials', { secretId, secretKey });
+    tencentSave.disabled = false;
+    if (saved) {
+      tencentSecretId.value = '';
+      tencentSecretKey.value = '';
+    }
+  });
+  renderRecognition();
   const translation = document.querySelector('#page-translation');
   const downloads = translation.querySelector('.translation-downloads');
   const translationModules = new Map();
@@ -471,6 +528,7 @@ export function mountSettings(host) {
       }
       syncMenu(languageMenu, languageTabs);
       syncMenu(backgroundMenu, backgroundTabs);
+      renderRecognition();
       inputDevices.updateNames();
       updateTitle();
       renderStyle();
@@ -618,6 +676,10 @@ export function mountSettings(host) {
         break;
       case 'language':
         applyLanguage(typeof payload === 'string' ? { lang: payload } : item);
+        break;
+      case 'recognition':
+        recognitionState = item;
+        renderRecognition();
         break;
       case 'inputs':
         inputDevices.update(item);

@@ -30,7 +30,18 @@ fn hf(path: &str, hosts: &[&str]) -> Vec<String> {
         .collect()
 }
 
-pub fn recognition() -> Vec<Asset> {
+pub fn vad() -> Asset {
+    asset("silero_vad.onnx", 643854, "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6", &[
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+        "https://huggingface.co/daxpatel235/silero-vad/resolve/main/silero_vad.onnx",
+        "https://hf-mirror.com/daxpatel235/silero-vad/resolve/main/silero_vad.onnx",
+        "https://huggingface.co/LlamaPal/silero-vad/resolve/main/silero_vad.onnx",
+        "https://hf-mirror.com/LlamaPal/silero-vad/resolve/main/silero_vad.onnx",
+        "https://raw.githubusercontent.com/maxwhipw/marmalade-stt-android/main/app/src/main/assets/vad/silero_vad.onnx",
+    ])
+}
+
+pub fn sensevoice() -> Vec<Asset> {
     let sense = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
     let other = "chris-cao/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17";
     let scope = "https://modelscope.cn/models/WEAAEW/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/master/";
@@ -46,17 +57,24 @@ pub fn recognition() -> Vec<Asset> {
         ));
     }
     vec![
-        asset("silero_vad.onnx", 643854, "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6", &[
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
-            "https://huggingface.co/daxpatel235/silero-vad/resolve/main/silero_vad.onnx",
-            "https://hf-mirror.com/daxpatel235/silero-vad/resolve/main/silero_vad.onnx",
-            "https://huggingface.co/LlamaPal/silero-vad/resolve/main/silero_vad.onnx",
-            "https://hf-mirror.com/LlamaPal/silero-vad/resolve/main/silero_vad.onnx",
-            "https://raw.githubusercontent.com/maxwhipw/marmalade-stt-android/main/app/src/main/assets/vad/silero_vad.onnx",
-        ]),
         Asset { path: "sense-voice/tokens.txt", size: 315894, hash: "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc", sources: tokens },
         Asset { path: "sense-voice/model.int8.onnx", size: 239233841, hash: "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51", sources: weights },
     ]
+}
+
+pub fn recognition() -> Vec<Asset> {
+    let mut assets = vec![vad()];
+    assets.extend(sensevoice());
+    assets
+}
+
+/// 云端引擎只需本机 VAD 分段，不下载识别权重。
+pub fn recognition_for(engine: &str) -> Vec<Asset> {
+    if engine == "tencent" {
+        vec![vad()]
+    } else {
+        recognition()
+    }
 }
 
 pub fn translation(direction: &str, runtime: &Path, state: &Path) -> Vec<Asset> {

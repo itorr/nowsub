@@ -82,6 +82,7 @@ pub fn run(
     let engine = match args.recognizer.as_str() {
         "sensevoice" => "sensevoice",
         "volcengine" => "volcengine",
+        "tencent" => "tencent",
         _ => "custom",
     };
     log::info("recognition", format_args!("loading engine={engine}"));
@@ -402,7 +403,7 @@ pub fn run(
 
         // interim：说话期间周期性整体重算
         let mut forced_text_cut: Option<Vec<f32>> = None;
-        let local_recognizer = args.recognizer != "volcengine";
+        let local_recognizer = !matches!(args.recognizer.as_str(), "volcengine" | "tencent");
         let elapsed_ms = if speech_started { now_ms().saturating_sub(utt_start_wall_ms) } else { 0 };
         let interim_due = local_recognizer && options.interim_ms != 0
             && (last_interim.elapsed() >= Duration::from_millis(options.interim_ms)

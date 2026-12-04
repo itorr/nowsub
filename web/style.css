@@ -349,6 +349,9 @@ legend { padding: 0; color: var(--muted); font-size: 12px; }
   justify-content: stretch;
 }
 .setting-pair :is(select, input[type="number"]) { min-width: 0; width: 100%; }
+.engine-hint { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; }
+.tencent-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
+.tencent-fields input { min-width: 0; width: 100%; }
 .caption-color-setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .caption-color-setting input { width: 100%; min-width: 0; height: 36px; }
 .settings-popover { position: fixed; inset: auto; margin: 0; padding: 5px; border: 1px solid var(--edge); border-radius: 8px; box-shadow: 0 8px 24px #0006; background: var(--card); color: var(--text); }
