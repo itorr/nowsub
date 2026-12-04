@@ -118,6 +118,25 @@
               <select class="settings-tab-menu" id="language-menu" aria-labelledby="language-label"></select>
             </div>
           </div>
+          <div class="setting-row setting-pair" id="recognition-engine">
+            <span id="recognition-engine-label" data-i18n="recognitionEngine">识别引擎</span>
+            <div class="setting-values">
+              <select id="recognition-engine-menu" aria-labelledby="recognition-engine-label"></select>
+              <small id="recognition-engine-hint" class="engine-hint"></small>
+            </div>
+          </div>
+          <div class="setting-row setting-pair" id="tencent-credentials" hidden>
+            <span id="tencent-credentials-label" data-i18n="tencentCredentials">腾讯云密钥</span>
+            <div class="setting-values">
+              <div class="tencent-fields">
+                <input id="tencent-secret-id" type="password" autocomplete="off" spellcheck="false" placeholder="SecretId" aria-label="SecretId">
+                <input id="tencent-secret-key" type="password" autocomplete="off" spellcheck="false" placeholder="SecretKey" aria-label="SecretKey">
+                <button type="button" id="tencent-save" data-i18n="tencentSave">保存</button>
+              </div>
+              <small id="tencent-status" class="engine-hint"></small>
+              <small class="engine-hint" data-i18n="tencentCredentialsHint">在腾讯云控制台「访问管理 → API 密钥」创建。密钥保存在本机设置中。</small>
+            </div>
+          </div>
           <section class="host-effect-inputs" aria-labelledby="host-effect-inputs-title">
             <h2 id="host-effect-inputs-title" data-i18n="hostEffectInputs">宿主效果器输入</h2>
             <div class="host-effect-cards">

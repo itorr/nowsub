@@ -263,6 +263,28 @@ impl App {
             "messages":self.locale.messages(),
         }));
     }
+    fn recognition_state(&self) -> Value {
+        let engine = services::recognizer_engine(&self.paths.state);
+        let tencent_available = self.paths.runtime.join("modules/tencent.asr.nowsub").is_file();
+        let (secret_id, secret_key) = services::tencent_credentials(&self.paths.state);
+        json!({
+            "type": "recognition",
+            "engine": engine,
+            "tencentAvailable": tencent_available,
+            "tencentConfigured": secret_id.is_some() && secret_key.is_some(),
+        })
+    }
+    fn publish_recognition(&mut self) {
+        let message = self.recognition_state();
+        self.publish(message);
+    }
+    fn restart_core(&mut self) {
+        self.publish(json!({"type":"modelLoading","data":true}));
+        let sender = self.notices.clone();
+        self.service.restart_core(move |result| {
+            send_notice(&sender, Notice::CoreStarted(result));
+        });
+    }
     fn start_core(&mut self) {
         self.publish(json!({"type":"modelLoading","data":true}));
         let sender = self.notices.clone();
@@ -650,9 +672,15 @@ impl App {
                 match result {
                     Ok(port) => {
                         log::info("service", format_args!("startup_complete port={port}"));
-                        self.endpoint = Some(local_endpoint(port));
+                        let endpoint = local_endpoint(port);
+                        self.endpoint = Some(endpoint.clone());
                         self.publish_desktop();
-                        self.connect();
+                        if self.connection_commands.is_some() {
+                            self.connect();
+                        } else {
+                            // 切换识别引擎会重启服务；连接线程仍在重试，让它改用新端口。
+                            self.command(json!({"type":"set_endpoint","url":endpoint.to_string()}));
+                        }
                     }
                     Err(error) => {
                         log::error("service", "startup_failed");
@@ -757,6 +785,7 @@ impl App {
                         "editing",
                         "style",
                         "language",
+                        "recognition",
                         "inputs",
                         "translation",
                         "translationModules",
@@ -823,6 +852,65 @@ impl App {
                 } else {
                     self.command(json!({"type":"set_language","lang":language}));
                 }
+            }
+            "setRecognizer" => {
+                ensure!(self.local, "{}", self.text("recognitionUnavailable"));
+                let engine = argument
+                    .as_str()
+                    .filter(|value| matches!(*value, "sensevoice" | "tencent"))
+                    .context(self.text("invalidRecognition"))?;
+                if engine == "tencent" {
+                    ensure!(
+                        self.paths.runtime.join("modules/tencent.asr.nowsub").is_file(),
+                        "{}",
+                        self.text("tencentUnavailable")
+                    );
+                    let (secret_id, secret_key) = services::tencent_credentials(&self.paths.state);
+                    ensure!(
+                        secret_id.is_some() && secret_key.is_some(),
+                        "{}",
+                        self.text("tencentCredentialsMissing")
+                    );
+                }
+                nowsub_state::set(&self.paths.state, services::RECOGNIZER_KEY, json!(engine))
+                    .context(self.text("saveRecognitionFailed"))?;
+                log::info("config", format_args!("recognizer={engine}"));
+                self.publish_recognition();
+                self.restart_core();
+                return Ok(json!(engine));
+            }
+            "setTencentCredentials" => {
+                ensure!(self.local, "{}", self.text("recognitionUnavailable"));
+                let read = |key: &str| {
+                    argument
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| (4..=256).contains(&value.len()))
+                        .map(str::to_owned)
+                };
+                let secret_id =
+                    read("secretId").context(self.text("tencentCredentialsInvalid"))?;
+                let secret_key =
+                    read("secretKey").context(self.text("tencentCredentialsInvalid"))?;
+                nowsub_state::set(
+                    &self.paths.state,
+                    services::TENCENT_SECRET_ID_KEY,
+                    json!(secret_id),
+                )
+                .context(self.text("saveRecognitionFailed"))?;
+                nowsub_state::set(
+                    &self.paths.state,
+                    services::TENCENT_SECRET_KEY_KEY,
+                    json!(secret_key),
+                )
+                .context(self.text("saveRecognitionFailed"))?;
+                log::info("config", "tencent_credentials_saved");
+                self.publish_recognition();
+                if services::recognizer_engine(&self.paths.state) == "tencent" {
+                    self.restart_core();
+                }
+                return Ok(json!(true));
             }
             "getInputs" => {
                 if !self.host_input {
@@ -1448,6 +1536,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     let apply_skin = app.skins.restore_style();
     app.publish_skins(apply_skin);
     app.publish_language();
+    app.publish_recognition();
     app.publish_translation_modules();
     if demo {
         app.caption_demo();

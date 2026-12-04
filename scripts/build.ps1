@@ -53,6 +53,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $rust 'nowsub_input_pcm.dll') -Destination (Join-Path $modules 'pcm.in.nowsub')
     Copy-Item -LiteralPath (Join-Path $rust 'nowsub_input_aud_io.dll') -Destination (Join-Path $modules 'aud-io.in.nowsub')
     Copy-Item -LiteralPath (Join-Path $rust 'nowsub_asr_sensevoice.dll') -Destination (Join-Path $modules 'sensevoice.asr.nowsub')
+    Copy-Item -LiteralPath (Join-Path $rust 'nowsub_asr_tencent.dll') -Destination (Join-Path $modules 'tencent.asr.nowsub')
     Copy-Item -LiteralPath (Join-Path $rust 'nowsub_translate_local.dll') -Destination (Join-Path $modules 'local.tr.nowsub')
     $bergamotPackage = 'bergamottranslatorsharp.0.7.0.nupkg'
     $archive = Join-Path $build $bergamotPackage
