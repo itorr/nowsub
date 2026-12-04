@@ -22,6 +22,7 @@ pub fn start(
     notify: impl Fn(Value) + Send + 'static,
 ) {
     thread::spawn(move || {
+        let mut endpoint = endpoint;
         let mut desired = [json!({"type":"set_language","lang":language}), Value::Null];
         let mut selected_input = None;
         let mut audcore_input = None;
@@ -55,6 +56,10 @@ pub fn start(
                     let mut saw_audcore = false;
                     'connected: while !shutdown.load(Ordering::Relaxed) {
                         for item in commands.try_iter().take(64) {
+                            if let Some(next) = endpoint_command(&item) {
+                                endpoint = next;
+                                continue;
+                            }
                             remember(
                                 &item,
                                 &mut desired,
@@ -105,16 +110,24 @@ pub fn start(
                 connection_failed = true;
             }
             if let Ok(command) = commands.recv_timeout(RETRY) {
-                remember(
-                    &command,
-                    &mut desired,
-                    &mut selected_input,
-                    &mut audcore_input,
-                    &mut style,
-                    &mut list_inputs,
-                );
+                if let Some(next) = endpoint_command(&command) {
+                    endpoint = next;
+                } else {
+                    remember(
+                        &command,
+                        &mut desired,
+                        &mut selected_input,
+                        &mut audcore_input,
+                        &mut style,
+                        &mut list_inputs,
+                    );
+                }
             }
             for item in commands.try_iter().take(64) {
+                if let Some(next) = endpoint_command(&item) {
+                    endpoint = next;
+                    continue;
+                }
                 remember(
                     &item,
                     &mut desired,
@@ -126,6 +139,12 @@ pub fn start(
             }
         }
     });
+}
+
+fn endpoint_command(item: &Value) -> Option<Url> {
+    (item["type"] == "set_endpoint")
+        .then(|| item["url"].as_str().and_then(|url| Url::parse(url).ok()))
+        .flatten()
 }
 
 fn remember(
