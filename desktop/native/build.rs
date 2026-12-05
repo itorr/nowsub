@@ -24,6 +24,9 @@ fn main() {
     );
     println!("cargo:rerun-if-env-changed=NOWSUB_WEBVIEW2_SDK");
     println!("cargo:rerun-if-changed=src/window.cpp");
+    println!("cargo:rerun-if-changed=src/window_geometry.cpp");
+    println!("cargo:rerun-if-changed=src/window_geometry.h");
+    println!("cargo:rerun-if-changed=src/smart_launch.cpp");
     println!("cargo:rerun-if-changed=src/screen_toast.cpp");
     println!("cargo:rerun-if-changed=src/screen_toast.h");
     println!("cargo:rerun-if-changed=../Preview.manifest");
@@ -32,6 +35,8 @@ fn main() {
         .cpp(true)
         .static_crt(true)
         .file("src/window.cpp")
+        .file("src/window_geometry.cpp")
+        .file("src/smart_launch.cpp")
         .file("src/screen_toast.cpp")
         .include(sdk.join("include"))
         .flag("/std:c++17")
@@ -78,6 +83,8 @@ fn main() {
         sdk.join("x64").display()
     );
     println!("cargo:rustc-link-lib=static=WebView2LoaderStatic");
+    println!("cargo:rustc-link-lib=oleaut32");
+    println!("cargo:rustc-link-lib=uiautomationcore");
     for library in [
         "advapi32", "comctl32", "comdlg32", "d3d11", "dcomp", "dwmapi", "dxgi", "gdi32", "ole32",
         "shell32", "shlwapi", "user32", "uuid", "version", "winmm",

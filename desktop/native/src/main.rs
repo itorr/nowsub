@@ -19,6 +19,10 @@ mod services;
 mod skin;
 #[cfg(target_os = "windows")]
 mod updates;
+#[cfg(target_os = "windows")]
+mod window_geometry;
+#[cfg(target_os = "windows")]
+mod smart_launch;
 
 #[cfg(target_os = "windows")]
 fn main() {
