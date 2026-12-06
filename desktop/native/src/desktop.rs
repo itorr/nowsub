@@ -22,7 +22,7 @@ use nowsub_state::log;
 use crate::{
     connection, download, locale::UiLocale, models,
     services::{self, Paths, Services},
-    skin, updates,
+    skin, updates, window_geometry, smart_launch,
 };
 
 const TRANSLATION_MODES: [&str; 5] = ["zh-ja", "ja-zh", "yue-zh", "zh-en", "en-zh"];
@@ -77,6 +77,8 @@ const SPOUT_VIEW: i32 = 2;
 const DEFAULT_SPOUT_SIZE: (i32, i32) = (1000, 300);
 
 extern "C" {
+    fn ns_smart_focus() -> *const c_char;
+    fn ns_smart_settings_focused() -> bool;
     fn ns_run(
         app: *mut c_void,
         runtime: *const c_char,
@@ -98,6 +100,8 @@ extern "C" {
     fn ns_toast(text: *const c_char) -> bool;
     fn ns_window(mode: i32, command: i32, text: *const c_char);
     fn ns_caption_geometry(top: f64, bottom: f64, dot_x: f64, dot_y: f64);
+    fn ns_get_window_geometry() -> *const c_char;
+    fn ns_set_window_geometry(monitor: i32, x: i32, y: i32, width: i32, height: i32, device: *const c_char) -> bool;
     fn ns_caption_options(
         visible: bool,
         frame: bool,
@@ -143,6 +147,7 @@ fn reveal_file(path: &Path) -> bool {
 }
 
 enum Notice {
+    SmartFocus(Value),
     Frame(Value),
     Service(&'static str),
     CoreStarted(Result<u16>),
@@ -218,6 +223,16 @@ struct App {
     language: String,
     locale: UiLocale,
     window: Value,
+    window_geometry: Option<Value>,
+    smart: Value,
+    smart_enabled: Arc<AtomicBool>,
+    smart_active: bool,
+    smart_settings_page: bool,
+    smart_current: Option<String>,
+    smart_scheduler: smart_launch::Scheduler,
+    smart_focus: Value,
+    smart_clock: std::time::Instant,
+    smart_restore: Option<(Value, Value)>,
     spout_enabled: bool,
     snapshot: HashMap<String, Value>,
     startup_status: Option<String>,
@@ -238,6 +253,89 @@ fn send_notice(out: &mpsc::Sender<Notice>, event: Notice) {
 }
 
 impl App {
+    fn smart_profile(&self) -> Value {
+        let id = self.smart_current.as_deref().or_else(|| self.smart["selected"].as_str()).unwrap_or("");
+        smart_launch::find(&self.smart, id).cloned().unwrap_or_else(smart_launch::profile)
+    }
+    fn publish_smart(&mut self) {
+        self.publish(json!({"type":"smartLaunch","data":self.smart_profile(),"config":self.smart,
+            "active":self.smart_active,"activeId":self.smart_current}));
+    }
+    fn smart_transition(&mut self, focus: Value) -> Result<()> {
+        self.smart_focus = focus;
+        let preview = self.smart_settings_page && unsafe { ns_smart_settings_focused() };
+        let next = self.smart_scheduler.choose(&self.smart, &self.smart_focus, preview, self.smart_clock.elapsed().as_secs_f64());
+        if next == self.smart_current { return Ok(()); }
+        if next.is_some() {
+            if !self.smart_active { self.smart_restore = Some((self.window.clone(), self.window_geometry()?)); }
+            self.smart_current = next;
+            self.smart_active = true;
+            let geometry = self.smart_profile()["geometry"].clone();
+            if let Err(error) = self.set_window_geometry(&geometry) {
+                self.smart_current = None;
+                self.smart_active = false;
+                self.smart_scheduler = Default::default();
+                if let Some((window, geometry)) = self.smart_restore.take() {
+                    self.window = window;
+                    self.apply_window();
+                    let _ = self.set_window_geometry(&geometry);
+                }
+                self.publish_smart();
+                return Err(error);
+            }
+        } else {
+            self.smart_active = false;
+            self.smart_current = None;
+            if let Some((window, geometry)) = self.smart_restore.take() {
+                self.window = window;
+                self.apply_window();
+                save_window(&self.paths.state, &self.window)?;
+                if let Err(error) = self.set_window_geometry(&geometry) {
+                    log::warn("smart", format_args!("restore_failed {error}"));
+                }
+            }
+        }
+        self.apply_window();
+        log::info("smart", format_args!("active={} rule={:?} normal_visible={}", self.smart_active, self.smart_current, self.window["visible"]));
+        self.publish_smart();
+        Ok(())
+    }
+    fn window_geometry(&self) -> Result<Value> {
+        let ptr = unsafe { ns_get_window_geometry() };
+        ensure!(!ptr.is_null(), "字幕窗体尚未创建");
+        let value: Value = serde_json::from_slice(unsafe { CStr::from_ptr(ptr).to_bytes() })?;
+        ensure!(window_geometry::parse(&value).is_some(), "无法读取字幕窗体位置");
+        Ok(value)
+    }
+    fn record_window_geometry(&mut self) -> Result<Value> {
+        let value = self.window_geometry()?;
+        let saved = window_geometry::saved(&value);
+        if self.smart_active {
+            let current = self.smart_current.clone();
+            if let Some(profile) = self.smart["profiles"].as_array_mut().and_then(|items| items.iter_mut().find(|p| p["id"].as_str() == current.as_deref())) {
+                if profile["geometry"] != saved {
+                    profile["geometry"] = saved;
+                    save_setting(&self.paths.state, smart_launch::KEY, &self.smart)?;
+                    self.publish_smart();
+                }
+            }
+            self.publish(json!({"type":"windowGeometry","data":value}));
+            return Ok(value);
+        }
+        if self.window_geometry.as_ref() != Some(&saved) {
+            save_setting(&self.paths.state, window_geometry::STATE_KEY, &saved)?;
+            self.window_geometry = Some(saved);
+        }
+        self.publish(json!({"type":"windowGeometry","data":value}));
+        Ok(value)
+    }
+    fn set_window_geometry(&mut self, value: &Value) -> Result<Value> {
+        let rect = window_geometry::parse(value).context("无效的字幕窗体位置或尺寸")?;
+        let device = CString::new(rect.device)?;
+        ensure!(unsafe { ns_set_window_geometry(rect.monitor, rect.x, rect.y, rect.width, rect.height, device.as_ptr()) },
+            "无法设置字幕窗体位置或尺寸");
+        self.record_window_geometry()
+    }
     fn publish(&mut self, mut message: Value) {
         if message["type"] == "style" {
             if let Some(url) = self.skins.desktop_font(&message["data"]) {
@@ -303,13 +401,13 @@ impl App {
         let setting = |key, default| self.window[key].as_bool().unwrap_or(default);
         unsafe {
             ns_caption_options(
-                setting("visible", true),
+                self.smart_active || setting("visible", true),
                 setting("frame", false),
                 setting("taskbar", true),
                 setting("locked", false),
                 setting("clickThrough", false),
                 setting("topmost", true),
-                self.window["opacity"].as_u64().unwrap_or(100).clamp(1, 100) as u32,
+                if self.smart_active { 100 } else { self.window["opacity"].as_u64().unwrap_or(100).clamp(1, 100) as u32 },
             )
         };
     }
@@ -600,6 +698,11 @@ impl App {
 
     fn receive(&mut self, event: Notice) {
         match event {
+            Notice::SmartFocus(matched) => {
+                if let Err(error) = self.smart_transition(matched) {
+                    log::warn("smart", format_args!("transition_failed {error}"));
+                }
+            }
             Notice::AutoUpdateCheck => {
                 if self.auto_updates {
                     self.check_updates(true);
@@ -765,6 +868,8 @@ impl App {
                         "skins",
                         "spout",
                         "spoutSize",
+                        "windowGeometry",
+                        "smartLaunch",
                     ]
                     .iter()
                     .filter_map(|key| self.snapshot.get(*key).cloned())
@@ -974,6 +1079,40 @@ impl App {
                 ensure!([top, bottom, dot_x, dot_y].iter().all(|point| (0.0..=1.0).contains(point))
                     && top < bottom, "无效的字幕范围");
                 unsafe { ns_caption_geometry(top, bottom, dot_x, dot_y) };
+            }
+            "getWindowGeometry" => return self.window_geometry(),
+            "validateSmartRule" if mode == 1 => {
+                let text = argument.as_str().context("规则必须是文本")?;
+                return match smart_launch::Rule::parse(text) {
+                    Ok(rule) => Ok(json!({"valid":true,"description":rule.description()})),
+                    Err(error) => Ok(json!({"valid":false,"error":format!("{error:#}")})),
+                };
+            }
+            "setSmartLaunch" if mode == 1 => {
+                smart_launch::validate(argument)?;
+                let old_geometry = self.smart_profile()["geometry"].clone();
+                save_setting(&self.paths.state, smart_launch::KEY, argument)?;
+                self.smart = argument.clone();
+                self.smart_enabled.store(self.smart["profiles"].as_array().unwrap().iter().any(|p| p["enabled"] == true), Ordering::Relaxed);
+                self.smart_transition(self.smart_focus.clone())?;
+                if self.smart_active && old_geometry != self.smart_profile()["geometry"] {
+                    let geometry = self.smart_profile()["geometry"].clone();
+                    self.set_window_geometry(&geometry)?;
+                }
+                self.publish_smart();
+            }
+            "setSmartSettingsPage" if mode == 1 => {
+                self.smart_settings_page = argument.as_bool().context("无效的页面状态")?;
+                self.smart_transition(self.smart_focus.clone())?;
+            }
+            "setWindowGeometry" if mode == 1 => {
+                if self.smart_active {
+                    ensure!(window_geometry::parse(argument).is_some(), "无效的字幕窗体位置或尺寸");
+                    if let Some((_, geometry)) = &mut self.smart_restore { *geometry = argument.clone(); }
+                    save_setting(&self.paths.state, window_geometry::STATE_KEY, argument)?;
+                    return Ok(argument.clone());
+                }
+                return self.set_window_geometry(argument);
             }
             "setWindow" => {
                 let changes = argument.as_object().context(self.text("invalidWindow"))?;
@@ -1400,6 +1539,15 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     let translation_installed = std::array::from_fn(|index| service.translation_installed(index));
     let translation_preferences = TranslationPreferences::load(&paths.state);
     let locale = UiLocale::resolve(language);
+    let saved_window_geometry = nowsub_state::get(&paths.state, window_geometry::STATE_KEY)
+        .filter(|value| window_geometry::parse(value).is_some());
+    let saved_smart = nowsub_state::get(&paths.state, smart_launch::KEY);
+    let smart = saved_smart.clone().map(smart_launch::migrate)
+        .filter(|v| smart_launch::validate(v).is_ok()).unwrap_or_else(smart_launch::defaults);
+    if saved_smart.as_ref().is_some_and(|v| v["version"] != 2) {
+        save_setting(&paths.state, smart_launch::KEY, &smart)?;
+    }
+    let smart_enabled = Arc::new(AtomicBool::new(smart["profiles"].as_array().unwrap().iter().any(|p| p["enabled"] == true)));
     let mut app = App {
         paths,
         endpoint: (!local).then_some(endpoint),
@@ -1424,6 +1572,16 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         language: language.to_owned(),
         locale,
         window,
+        window_geometry: saved_window_geometry,
+        smart,
+        smart_enabled: smart_enabled.clone(),
+        smart_active: false,
+        smart_settings_page: false,
+        smart_current: None,
+        smart_scheduler: Default::default(),
+        smart_focus: Value::Null,
+        smart_clock: std::time::Instant::now(),
+        smart_restore: None,
         spout_enabled,
         snapshot: Default::default(),
         startup_status: None,
@@ -1437,6 +1595,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         update_release: None,
     };
     app.publish_desktop();
+    app.publish_smart();
     app.publish(json!({"type":"window","data":app.window}));
     app.publish_welcome(None);
     app.publish_update();
@@ -1469,6 +1628,19 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     let runtime = CString::new(app.paths.runtime.to_string_lossy().as_bytes())?;
     let state = CString::new(app.paths.state.to_string_lossy().as_bytes())?;
     let code = unsafe {
+        let sender = app.notices.clone();
+        let stopped = app.stop.clone();
+        thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                thread::sleep(std::time::Duration::from_millis(350));
+                if stopped.load(Ordering::Relaxed) { break; }
+                let matched = if smart_enabled.load(Ordering::Relaxed) {
+                    let ptr = ns_smart_focus();
+                    if ptr.is_null() { Value::Null } else { serde_json::from_slice(CStr::from_ptr(ptr).to_bytes()).unwrap_or(Value::Null) }
+                } else { Value::Null };
+                send_notice(&sender, Notice::SmartFocus(matched));
+            }
+        });
         ns_run(
             &mut app as *mut App as *mut c_void,
             runtime.as_ptr(),
@@ -1560,6 +1732,8 @@ fn asset(path: &str) -> Option<&'static [u8]> {
         "/spout.mjs" => include_bytes!("../../../web/spout.mjs"),
         "/protocol.mjs" => include_bytes!("../../../web/protocol.mjs"),
         "/renderer.mjs" => include_bytes!("../../../web/renderer.mjs"),
+        "/smart-ui.mjs" => include_bytes!("../../../web/smart-ui.mjs"),
+        "/smart-launch.mjs" => include_bytes!("../../../web/smart-launch.mjs"),
         "/loading-shader.mjs" => include_bytes!("../../../web/loading-shader.mjs"),
         "/caption-controls.mjs" => include_bytes!("../../../web/caption-controls.mjs"),
         "/balanced-lines.mjs" => include_bytes!("../../../web/balanced-lines.mjs"),
@@ -1650,6 +1824,23 @@ unsafe extern "C" fn ns_drain(app: *mut c_void) {
     }
     while let Ok(event) = app.pending.try_recv() {
         app.receive(event);
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn ns_restore_window_geometry(app: *mut c_void) {
+    let app = &mut *app.cast::<App>();
+    if let Some(value) = app.window_geometry.clone() {
+        if let Err(error) = app.set_window_geometry(&value) {
+            log::warn("desktop", format_args!("window_geometry_restore_failed {error}"));
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn ns_window_geometry_changed(app: *mut c_void) {
+    if let Err(error) = (&mut *app.cast::<App>()).record_window_geometry() {
+        log::warn("desktop", format_args!("window_geometry_save_failed {error}"));
     }
 }
 

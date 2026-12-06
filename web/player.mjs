@@ -1,3 +1,5 @@
+import {effectiveSmartStyle} from './smart-launch.mjs';
+import {createCaptionHistory,arrangeCaptionRows,mountSmartAppearance} from './smart-ui.mjs';
 import { connectCaptionFeed } from './edo-captions.mjs';
 import { captionEndpoint, captionLines, captionPreview, defaultStyle, mergeStyle } from './protocol.mjs';
 
@@ -31,6 +33,10 @@ if (settings) {
     redrawControls();
   } : undefined, Boolean(floating));
   let style = { ...defaultStyle };
+  let smartProfile=null;
+  const history=createCaptionHistory();
+  let historyLines=[];
+  if(floating)mountSmartAppearance(host,caption);
   let lines = [];
   let skinPage;
   let fontOverride = null;
@@ -62,17 +68,20 @@ if (settings) {
 
   function redraw() {
     clearTimeout(expiry);
-    const hold = style.hold * 1000;
+    const renderStyle=smartProfile?effectiveSmartStyle(smartProfile):style;
+    const hold = renderStyle.hold * 1000;
     const remaining = (awaitingFinalTranslation ? Math.max(hold, translationGraceMs) : hold) - (Date.now() - arrived);
-    if (!persistent && remaining <= 0) lines = [];
+    if (!persistent && remaining <= 0) {lines = [];historyLines=[];history.reset();}
     const hasLines = lines.some(Boolean);
     const preview = editing && (!hasLines || persistent);
     const hasDirection = previewTranslation?.enabled
       && (previewTranslation.direction || previewTranslation.directions?.length);
     const sampleLanguage = previewLanguage === 'auto' && !hasDirection ? previewLocale : previewLanguage;
-    const visibleLines = loading ? [] : preview ? captionPreview(sampleLanguage, previewTranslation) : lines;
+    const visibleLines = loading ? [] : smartProfile
+      ? arrangeCaptionRows(preview ? ['历史句字幕预览','当前句字幕预览'] : historyLines,smartProfile.layout)
+      : preview ? captionPreview(sampleLanguage, previewTranslation) : lines;
     const placeholder = !preview && translationPlaceholder;
-    const webDraws = webSkin?.(skinPage, {
+    const webDraws = webSkin?.(smartProfile?null:skinPage, {
       lines: visibleLines.filter(Boolean),
       placeholder,
       lang: (preview ? sampleLanguage : captionLanguage) || null,
@@ -81,13 +90,18 @@ if (settings) {
       sequence: captionSequence,
       layout: { size: style.size, letterSpacing: style.letterSpacing, lineHeight: style.lineHeight, fontOverride },
     });
-    draw(webDraws ? [] : visibleLines, style, placeholder);
+    const layout=smartProfile?.layout;
+    draw(webDraws ? [] : visibleLines, smartProfile ? {...renderStyle,history:true,
+      historyOrder:layout.order,historyAlign:layout.historyAlign,currentAlign:layout.currentAlign,
+      historyPosition:layout.historyPosition,currentPosition:layout.currentPosition,rowGap:layout.gap,
+      previousSize:layout.previousSize,currentSize:layout.currentSize} : style, placeholder);
     if (hasLines && !persistent) expiry = setTimeout(redraw, Math.max(1, remaining));
   }
 
   function receive(message, replaceStyle = false) {
     const data = message?.data;
-    if (message?.type === 'style') {
+    if(floating && message?.type==='smartLaunch'){smartProfile=message.active?message.data:null;redraw();}
+    else if (message?.type === 'style') {
       style = mergeStyle(replaceStyle ? defaultStyle : style, data);
       skinPage = message.web;
       fontOverride = message.fontOverride ?? null;
@@ -123,6 +137,7 @@ if (settings) {
       redrawControls();
       redraw();
     } else if (message?.type === 'caption') {
+      historyLines=history.accept(data,data?.final!==false && message.transient!==true).lines;
       lines = captionLines(data);
       captionLanguage = typeof data?.lang === 'string' ? data.lang : null;
       captionFinal = data?.final !== false && message.transient !== true;

@@ -30,7 +30,9 @@ function paintLine(context, text, x, y, limit, stroke, spacing) {
   const glyphs = segments(text, graphemes);
   const width = measureSpaced(context, text, spacing);
   const scale = width > limit ? limit / width : 1;
-  let offset = x - width * scale / 2;
+  const align = context.textAlign;
+  let offset = x - width * scale * (align === 'left' || align === 'start' ? 0 : align === 'right' || align === 'end' ? 1 : .5);
+  context.textAlign = 'center';
   for (const glyph of glyphs) {
     const glyphWidth = context.measureText(glyph).width;
     const center = offset + glyphWidth * scale / 2;
@@ -38,6 +40,7 @@ function paintLine(context, text, x, y, limit, stroke, spacing) {
     context.fillText(glyph, center, y, glyphWidth * scale);
     offset += (glyphWidth + spacing) * scale;
   }
+  context.textAlign = align;
 }
 
 export function wrapCaption(text, limit, measure, rowLimit = maxLines) {
@@ -437,7 +440,7 @@ export function createRenderer(container, raster = container.querySelector('#ras
     previous = [captions, style, translationPlaceholder];
     clearTimeout(terminalTimer);
     updateAssets(style);
-    const texts = captions.filter(Boolean);
+    const texts = style.history && captions.some(Boolean) ? captions : captions.filter(Boolean);
     const { width, height } = container.getBoundingClientRect();
     const ready = !imageSource || background || backgroundFailed;
     const visible = Boolean(ready && texts.length && width && height);
@@ -470,7 +473,7 @@ export function createRenderer(container, raster = container.querySelector('#ras
       try { backend = initializeGl(composite); } catch { backend = null; }
     }
 
-    const viewportScale = Math.sqrt(width / 900 * (height / 300));
+    const viewportScale = style.history ? 1 : Math.sqrt(width / 900 * (height / 300));
     if (style.terminal) {
       const now = performance.now();
       const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -510,9 +513,10 @@ export function createRenderer(container, raster = container.querySelector('#ras
     const frame = compact
       ? compactFrame(background, pixelsWide, Math.min(pixelsHigh, compactHeight), style.backgroundSlices)
       : null;
+    const tightHistory = style.history && !bubble && !frame && !fillWindow;
     const insets = background ? style.backgroundInsets : null;
     const plainWideCaption = wideCaption && !imageSource && !bubble && !fillWindow;
-    const defaultInset = fillWindow ? width * .21
+    const defaultInset = style.history ? 0 : fillWindow ? width * .21
       : (width - Math.min(plainWideCaption ? width : 860, width * .92)) / 2;
     const leftInset = Math.max(frame ? frame.left / dpr : defaultInset, (insets?.[0] ?? 0) * width);
     const rightInset = Math.max(frame ? frame.right / dpr : defaultInset, (insets?.[1] ?? 0) * width);
@@ -522,16 +526,29 @@ export function createRenderer(container, raster = container.querySelector('#ras
     const bubbleTail = 40 * bubbleUnit;
     const bubbleStroke = 8 * bubbleUnit;
     const bubbleMaxWidth = width * .9;
-    const limit = Math.max(1, bubble ? bubbleMaxWidth - bubblePadX * 2
+    const limit = Math.max(1, style.history ? width : bubble ? bubbleMaxWidth - bubblePadX * 2
       : width - leftInset - rightInset - padding * 2);
     const family = [fontFace?.family, style.font && JSON.stringify(style.font), 'system-ui', 'sans-serif']
       .filter(Boolean).join(', ');
     const layout = scale => texts.map((text, index) => {
-      const size = style.size * viewportScale * scale * (index === 0 ? 1 : .72);
-      const font = `${bubble ? 900 : 700} ${size}px ${family}`;
-      const spacing = Math.round((style.letterSpacing - 1) * size * 1000) / 1000;
+      const rowPercent = groupsSizeFor(index);
+      let size = (style.history && Number.isFinite(rowPercent) ? defaultStyle.size * rowPercent / 100 : style.size)
+        * viewportScale * scale * (style.history || index === 0 ? 1 : .72);
+      let font = `${bubble ? 900 : 700} ${size}px ${family}`;
+      let spacing = Math.round((style.letterSpacing - 1) * size * 1000) / 1000;
       context.font = font;
       if ('letterSpacing' in context) context.letterSpacing = `${spacing}px`;
+      if (style.history) {
+        context.textAlign = 'center';
+        const rowLimit = Math.max(1, width - style.outline);
+        const lines = wrapCaption(text, rowLimit, value => {
+          const ink = context.measureText(value);
+          return Math.max(measureSpaced(context, value, spacing), ink.actualBoundingBoxLeft + ink.actualBoundingBoxRight);
+        }, 1);
+        return { font, lines, reference: lines, rows: 1, size, spacing,
+          align: isHistoryRow(index) ? style.historyAlign || 'center' : style.currentAlign || 'center',
+          position: isHistoryRow(index) ? style.historyPosition || 0 : style.currentPosition || 0 };
+      }
       const measure = value => measureSpaced(context, value, spacing);
       const wrap = compact ? text => [fitCaptionTail(text, limit, measure)]
         : (text, rows) => wrapCaption(text, limit, measure, rows);
@@ -540,6 +557,12 @@ export function createRenderer(container, raster = container.querySelector('#ras
       const lines = index ? wrap(text, reference.length) : reference;
       return { font, lines, reference, rows: reference.length, size, spacing };
     });
+    function groupsSizeFor(index) {
+      return isHistoryRow(index) ? style.previousSize : style.currentSize;
+    }
+    function isHistoryRow(index) {
+      return texts.length > 1 && index === (style.historyOrder === 'current-first' ? 1 : 0);
+    }
     let scale = 1;
     let groups = layout(scale);
     const textHeight = () => groups.reduce(
@@ -548,12 +571,35 @@ export function createRenderer(container, raster = container.querySelector('#ras
     const availableHeight = Math.max(1, bubble ? height * .86 - bubbleTail - bubblePadY * 2 : frame
       ? frame.height / dpr * .90 - padding * 2
       : height * (fillWindow ? .74 : .90) - padding * 2 - (fillWindow ? 0 : Math.min(32, height * .08)));
-    if (totalHeight > availableHeight) {
+    if (!style.history && totalHeight > availableHeight) {
       scale = availableHeight / totalHeight;
       groups = layout(scale);
     }
     const left = (width + leftInset - rightInset) / 2;
     let baseline = height * .93 - padding;
+    let edgeRows;
+    if (tightHistory) {
+      // Keep both rows in one compact block. Empty window space must not become line spacing.
+      const edge = Math.min(11, height / 8);
+      const rowGap = groups.length > 1 ? (style.rowGap ?? 2) : 0;
+        edgeRows = groups.map(group => {
+          context.font = group.font;
+          context.textBaseline = 'bottom';
+          const ink = context.measureText(group.lines[0] || '国Ag');
+          const ascent = ink.actualBoundingBoxAscent ?? group.size;
+          const descent = ink.actualBoundingBoxDescent ?? 0;
+          const stroke = style.history ? style.outline / 2 : style.outline * group.size / style.size / 2;
+          return { ascent, descent, stroke, height: ascent + descent + stroke * 2 };
+        });
+      let bottom = height - edge;
+      for (let index = edgeRows.length - 1; index >= 0; index--) {
+        const row = edgeRows[index];
+        row.baseline = bottom - row.stroke - row.descent;
+        row.bottom = bottom;
+        row.top = bottom - row.height;
+        bottom = row.top - rowGap;
+      }
+    }
     let paintedBounds;
     if (bubble) {
       let longest = 0;
@@ -580,9 +626,11 @@ export function createRenderer(container, raster = container.querySelector('#ras
     }
     publishBounds?.([
       insets?.[0] > (frame ? frame.left / dpr : defaultInset) / width ? leftInset / width : 0,
-      paintedBounds && !bubble ? paintedBounds[0] / pixelsHigh : 0,
+      edgeRows ? Math.max(0, Math.min(...edgeRows.filter((row, i) => groups[i].lines[0]).map(row => row.top)) - 3) / height
+        : paintedBounds && !bubble ? paintedBounds[0] / pixelsHigh : 0,
       insets?.[1] > (frame ? frame.right / dpr : defaultInset) / width ? 1 - rightInset / width : 1,
-      paintedBounds && !bubble ? paintedBounds[1] / pixelsHigh : 1,
+      edgeRows ? Math.min(1, (Math.max(...edgeRows.filter((row, i) => groups[i].lines[0]).map(row => row.bottom)) + 3) / height)
+        : paintedBounds && !bubble ? paintedBounds[1] / pixelsHigh : 1,
     ]);
     if (paintedBounds) {
       const backgroundCenter = (paintedBounds[0] + paintedBounds[1]) / (2 * dpr);
@@ -615,14 +663,24 @@ export function createRenderer(container, raster = container.querySelector('#ras
       ctx.fillStyle = fill;
       let y = baseline;
       for (let groupIndex = groups.length - 1; groupIndex >= 0; groupIndex--) {
-        const { font, lines, rows, size, spacing } = groups[groupIndex];
+        const { font, lines, rows, size, spacing, align = 'center', position = 0 } = groups[groupIndex];
         const lineHeight = size * style.lineHeight;
         ctx.font = font;
+        ctx.textAlign = 'center';
         if ('letterSpacing' in ctx) ctx.letterSpacing = `${spacing}px`;
-        ctx.lineWidth = style.outline * size / style.size;
+        ctx.lineWidth = style.history ? style.outline : style.outline * size / style.size;
         for (let i = lines.length - 1; i >= 0; i--) {
-          const lineY = y - (rows - 1 - i) * lineHeight;
-          paintLine(ctx, lines[i], left, lineY, limit, style.outline > 0, spacing);
+          const lineY = edgeRows ? edgeRows[groupIndex].baseline : y - (rows - 1 - i) * lineHeight;
+          let textX = left;
+          if (style.history) {
+            const ink = ctx.measureText(lines[i]);
+            const stroke = ctx.lineWidth / 2;
+            const first = (ink.actualBoundingBoxLeft ?? ink.width / 2) + stroke;
+            const last = width - (ink.actualBoundingBoxRight ?? ink.width / 2) - stroke;
+            const anchor = align === 'left' ? first : align === 'right' ? last : (first + last) / 2;
+            textX = anchor + width * position / 100;
+          }
+          paintLine(ctx, lines[i], textX, lineY, limit, style.outline > 0, spacing);
         }
         y -= rows * lineHeight + gap * scale;
       }

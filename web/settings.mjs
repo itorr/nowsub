@@ -1,9 +1,11 @@
+import {mountSmartLaunch} from './smart-launch.mjs';
 import { defaultStyle, mergeStyle } from './protocol.mjs';
 import { mountSkins } from './skins.mjs';
 import { mountInputDevices } from './input-devices.mjs';
 
 export function mountSettings(host) {
   document.body.append(document.querySelector('#settings').content.cloneNode(true));
+  mountSmartLaunch(host);
   const settingsPane = document.querySelector('.settings');
   let messages = {};
   const t = (key, fallback) => messages[key] ?? fallback;
