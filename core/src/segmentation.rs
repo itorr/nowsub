@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const STATE_KEY: &str = "segmentation";
+const MIN_VAD_THRESHOLD: f64 = 0.02;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -42,14 +43,21 @@ impl Segmentation {
             && (1..=60).contains(&self.max_speech_seconds)
             && (self.interim_ms == 0 || (50..=5000).contains(&self.interim_ms))
             && self.min_speech_ms <= 2000
-            && (0.01..=0.99).contains(&self.vad_threshold)
+            && (MIN_VAD_THRESHOLD..=0.99).contains(&self.vad_threshold)
             && (0.0..=0.2).contains(&self.min_rms)
             && self.overlap_ms <= 500
     }
 
     pub fn load(state: &Path) -> Option<Self> {
-        let value = nowsub_state::get(state, STATE_KEY)?;
-        let options: Self = serde_json::from_value(value).ok()?;
+        Self::from_saved(nowsub_state::get(state, STATE_KEY)?)
+    }
+
+    fn from_saved(value: serde_json::Value) -> Option<Self> {
+        let mut options: Self = serde_json::from_value(value).ok()?;
+        // Older releases accepted 0.01, which the Silero VAD rejects.
+        if (0.01..MIN_VAD_THRESHOLD).contains(&options.vad_threshold) {
+            options.vad_threshold = MIN_VAD_THRESHOLD;
+        }
         options.valid().then_some(options)
     }
 }
@@ -68,5 +76,24 @@ mod tests {
         assert_eq!(options.silence_ms, 250);
         assert_eq!(serde_json::from_value::<Segmentation>(json!(options)).unwrap(), options);
         assert!(!Segmentation { vad_threshold: 1.0, ..options }.valid());
+    }
+
+    #[test]
+    fn legacy_vad_threshold_is_raised_without_resetting_other_settings() {
+        let saved = Segmentation {
+            vad_threshold: 0.01,
+            silence_ms: 500,
+            ..Segmentation::default()
+        };
+        assert!(!saved.valid());
+        let restored = Segmentation::from_saved(json!(saved)).unwrap();
+        assert_eq!(
+            restored,
+            Segmentation {
+                vad_threshold: 0.02,
+                ..saved
+            }
+        );
+        assert!(restored.valid());
     }
 }
