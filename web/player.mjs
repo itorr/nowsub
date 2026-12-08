@@ -1,5 +1,6 @@
 import { connectCaptionFeed } from './edo-captions.mjs';
-import { captionEndpoint, captionLines, captionPreview, defaultStyle, mergeStyle } from './protocol.mjs';
+import { captionEndpoint, captionLines, captionPreview, defaultStyle, mergeStyle, createCaptionHistory, captionLayoutKey, readCaptionLayout, arrangeCaptionRows } from './protocol.mjs';
+import { effectiveSmartStyle } from './smart-launch.mjs';
 
 const translationGraceMs = 2500;
 const host = location.origin === 'https://app.nowsub.invalid' ? window.nowsub : null;
@@ -14,6 +15,7 @@ if (settings) {
   subscribeHost(mountSettings(host));
 } else {
   const { createRenderer } = await import('./renderer.mjs');
+  const { mountCaptionWindowControls, captionTextStyleKey } = await import('./window-controls.mjs');
   const caption = document.querySelector('#caption');
   const [drawCaptionControls, showLoading] = floating ? await Promise.all([
     import('./caption-controls.mjs').then(module => module.drawCaptionControls),
@@ -23,6 +25,7 @@ if (settings) {
   const controls = document.querySelector('#caption-controls');
   caption.hidden = false;
   const raster = caption.querySelector('#raster');
+  if (floating) mountCaptionWindowControls(host, caption);
   const publishFrame = spout ? (await import('./spout.mjs')).mountSpout(raster) : undefined;
   let outlineBounds;
   let lastGeometry;
@@ -31,7 +34,18 @@ if (settings) {
     redrawControls();
   } : undefined, Boolean(floating));
   let style = { ...defaultStyle };
+  let smartProfile = null;
   let lines = [];
+  const history = createCaptionHistory();
+  let rolling = false;
+  let localLayout = readCaptionLayout();
+  window.addEventListener('storage', event => {
+    if(event.key===captionTextStyleKey)redraw();
+    if (event.key === captionLayoutKey || event.key === null) {
+      localLayout = readCaptionLayout();
+      redraw();
+    }
+  });
   let skinPage;
   let fontOverride = null;
   let captionLanguage;
@@ -51,7 +65,7 @@ if (settings) {
   let loadingLabel;
   let previewTranslation;
   const redrawControls = () => {
-    const geometry = drawCaptionControls?.(controls, hovering, locked && !editing, outlineBounds);
+    const geometry = drawCaptionControls?.(controls, hovering, locked, outlineBounds);
     if (!geometry) return;
     const key = geometry.map(value => Math.round(value * 10000)).join(',');
     if (key !== lastGeometry) {
@@ -62,17 +76,23 @@ if (settings) {
 
   function redraw() {
     clearTimeout(expiry);
-    const hold = style.hold * 1000;
+    const renderStyle = smartProfile ? effectiveSmartStyle(smartProfile) : style;
+    const layout = smartProfile ? smartProfile.layout : localLayout;
+    const hold = renderStyle.hold * 1000;
     const remaining = (awaitingFinalTranslation ? Math.max(hold, translationGraceMs) : hold) - (Date.now() - arrived);
-    if (!persistent && remaining <= 0) lines = [];
+    if (!persistent && remaining <= 0) { lines = []; history.reset(); }
     const hasLines = lines.some(Boolean);
     const preview = editing && (!hasLines || persistent);
     const hasDirection = previewTranslation?.enabled
       && (previewTranslation.direction || previewTranslation.directions?.length);
     const sampleLanguage = previewLanguage === 'auto' && !hasDirection ? previewLocale : previewLanguage;
-    const visibleLines = loading ? [] : preview ? captionPreview(sampleLanguage, previewTranslation) : lines;
+    const historyMode = Boolean(floating && (!skinPage || smartProfile));
+    const sample = captionPreview(sampleLanguage, previewTranslation);
+    const previewLines = historyMode ? arrangeCaptionRows(['历史句字幕预览', '当前句字幕预览'], layout) : sample;
+    const contentLines = rolling ? arrangeCaptionRows(lines, layout) : lines;
+    const visibleLines = loading ? [] : preview ? previewLines : contentLines;
     const placeholder = !preview && translationPlaceholder;
-    const webDraws = webSkin?.(skinPage, {
+    const webDraws = webSkin?.(smartProfile ? null : skinPage, {
       lines: visibleLines.filter(Boolean),
       placeholder,
       lang: (preview ? sampleLanguage : captionLanguage) || null,
@@ -81,13 +101,17 @@ if (settings) {
       sequence: captionSequence,
       layout: { size: style.size, letterSpacing: style.letterSpacing, lineHeight: style.lineHeight, fontOverride },
     });
-    draw(webDraws ? [] : visibleLines, style, placeholder);
+    const paintStyle=smartProfile?renderStyle:style;
+    draw(webDraws ? [] : visibleLines, historyMode ? { ...paintStyle, history: true, historyOrder: layout.order, historyAlign: layout.historyAlign, currentAlign: layout.currentAlign, historyPosition: layout.historyPosition, currentPosition: layout.currentPosition, historyOffsetPx: layout.historyOffsetPx, currentOffsetPx: layout.currentOffsetPx, rowGap: layout.gap, previousSize: layout.previousSize, currentSize: layout.currentSize, lineHeight: Math.max(1.2, renderStyle.lineHeight) } : paintStyle, placeholder);
     if (hasLines && !persistent) expiry = setTimeout(redraw, Math.max(1, remaining));
   }
 
   function receive(message, replaceStyle = false) {
     const data = message?.data;
-    if (message?.type === 'style') {
+    if (floating && message?.type === 'smartLaunch') {
+      smartProfile = message.active ? message.data : null;
+      redraw();
+    } else if (message?.type === 'style') {
       style = mergeStyle(replaceStyle ? defaultStyle : style, data);
       skinPage = message.web;
       fontOverride = message.fontOverride ?? null;
@@ -123,11 +147,18 @@ if (settings) {
       redrawControls();
       redraw();
     } else if (message?.type === 'caption') {
+      rolling = Boolean(floating && (!skinPage || smartProfile) && !data?.demo);
+      if (rolling) {
+        const result = history.accept(data, data?.final !== false && message.transient !== true);
+        lines = result.lines;
+        if (!result.changed) { redraw(); return; }
+      } else { history.reset(); }
+      if (!rolling)
       lines = captionLines(data);
       captionLanguage = typeof data?.lang === 'string' ? data.lang : null;
       captionFinal = data?.final !== false && message.transient !== true;
       captionSequence++;
-      translationPlaceholder = (data?.translation?.pending === true || data?.translation?.unavailable === true)
+      translationPlaceholder = !rolling && (data?.translation?.pending === true || data?.translation?.unavailable === true)
         && !(typeof data.translation.text === 'string' && data.translation.text.trim());
       awaitingFinalTranslation = data?.translation?.pending === true && Number.isFinite(data?.dur);
       persistent = Boolean(host && data?.demo === true);

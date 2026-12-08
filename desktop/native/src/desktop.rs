@@ -1,4 +1,6 @@
 use anyhow::{anyhow, ensure, Context, Result};
+use nowsub_core::segmentation::{Segmentation, STATE_KEY as SEGMENTATION_KEY};
+use nowsub_state::log;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -16,13 +18,13 @@ use std::{
     thread,
 };
 use url::Url;
-use nowsub_core::segmentation::{Segmentation, STATE_KEY as SEGMENTATION_KEY};
-use nowsub_state::log;
 
 use crate::{
-    connection, download, locale::UiLocale, models,
+    connection, download,
+    locale::UiLocale,
+    models,
     services::{self, Paths, Services},
-    skin, updates,
+    skin, smart_launch, updates, window_geometry,
 };
 
 const TRANSLATION_MODES: [&str; 5] = ["zh-ja", "ja-zh", "yue-zh", "zh-en", "en-zh"];
@@ -48,7 +50,10 @@ fn recent_release_changes(changelog: &str) -> Vec<&str> {
             if !heading.starts_with(|c: char| c.is_ascii_digit()) {
                 return None;
             }
-            let changes: Vec<_> = lines.filter_map(|line| line.strip_prefix("- ")).take(5).collect();
+            let changes: Vec<_> = lines
+                .filter_map(|line| line.strip_prefix("- "))
+                .take(5)
+                .collect();
             (!changes.is_empty()).then_some(changes)
         })
         .unwrap_or_default()
@@ -77,6 +82,8 @@ const SPOUT_VIEW: i32 = 2;
 const DEFAULT_SPOUT_SIZE: (i32, i32) = (1000, 300);
 
 extern "C" {
+    fn ns_smart_focus() -> *const c_char;
+    fn ns_smart_settings_focused() -> bool;
     fn ns_run(
         app: *mut c_void,
         runtime: *const c_char,
@@ -98,6 +105,15 @@ extern "C" {
     fn ns_toast(text: *const c_char) -> bool;
     fn ns_window(mode: i32, command: i32, text: *const c_char);
     fn ns_caption_geometry(top: f64, bottom: f64, dot_x: f64, dot_y: f64);
+    fn ns_get_window_geometry() -> *const c_char;
+    fn ns_set_window_geometry(
+        monitor: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        device: *const c_char,
+    ) -> bool;
     fn ns_caption_options(
         visible: bool,
         frame: bool,
@@ -117,11 +133,17 @@ extern "C" {
 #[link(name = "shell32")]
 extern "system" {
     fn SHParseDisplayName(
-        name: *const u16, binding: *mut c_void, item: *mut *mut c_void,
-        flags: u32, attributes: *mut u32,
+        name: *const u16,
+        binding: *mut c_void,
+        item: *mut *mut c_void,
+        flags: u32,
+        attributes: *mut u32,
     ) -> i32;
     fn SHOpenFolderAndSelectItems(
-        item: *const c_void, count: u32, children: *const *const c_void, flags: u32,
+        item: *const c_void,
+        count: u32,
+        children: *const *const c_void,
+        flags: u32,
     ) -> i32;
 }
 #[link(name = "ole32")]
@@ -130,10 +152,21 @@ extern "system" {
 }
 
 fn reveal_file(path: &Path) -> bool {
-    let name = path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let name = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
     let mut item = ptr::null_mut();
     unsafe {
-        if SHParseDisplayName(name.as_ptr(), ptr::null_mut(), &mut item, 0, ptr::null_mut()) < 0 {
+        if SHParseDisplayName(
+            name.as_ptr(),
+            ptr::null_mut(),
+            &mut item,
+            0,
+            ptr::null_mut(),
+        ) < 0
+        {
             return false;
         }
         let result = SHOpenFolderAndSelectItems(item, 0, ptr::null(), 0);
@@ -143,6 +176,7 @@ fn reveal_file(path: &Path) -> bool {
 }
 
 enum Notice {
+    SmartFocus(Value),
     Frame(Value),
     Service(&'static str),
     CoreStarted(Result<u16>),
@@ -218,6 +252,16 @@ struct App {
     language: String,
     locale: UiLocale,
     window: Value,
+    window_geometry: Option<Value>,
+    smart: Value,
+    smart_enabled: Arc<AtomicBool>,
+    smart_active: bool,
+    smart_settings_page: bool,
+    smart_current: Option<String>,
+    smart_scheduler: smart_launch::Scheduler,
+    smart_focus: Value,
+    smart_clock: std::time::Instant,
+    smart_restore: Option<(Value, Value)>,
     spout_enabled: bool,
     snapshot: HashMap<String, Value>,
     startup_status: Option<String>,
@@ -238,6 +282,130 @@ fn send_notice(out: &mpsc::Sender<Notice>, event: Notice) {
 }
 
 impl App {
+    fn smart_profile(&self) -> Value {
+        let id = self
+            .smart_current
+            .as_deref()
+            .or_else(|| self.smart["selected"].as_str())
+            .unwrap_or("");
+        smart_launch::find(&self.smart, id)
+            .cloned()
+            .unwrap_or_else(smart_launch::profile)
+    }
+    fn publish_smart(&mut self) {
+        self.publish(
+            json!({"type":"smartLaunch","data":self.smart_profile(),"config":self.smart,
+            "active":self.smart_active,"activeId":self.smart_current}),
+        );
+    }
+    fn smart_transition(&mut self, focus: Value) -> Result<()> {
+        self.smart_focus = focus;
+        let preview = self.smart_settings_page && unsafe { ns_smart_settings_focused() };
+        let next = self.smart_scheduler.choose(
+            &self.smart,
+            &self.smart_focus,
+            preview,
+            self.smart_clock.elapsed().as_secs_f64(),
+        );
+        if next == self.smart_current {
+            return Ok(());
+        }
+        if next.is_some() {
+            if !self.smart_active {
+                self.smart_restore = Some((self.window.clone(), self.window_geometry()?));
+            }
+            self.smart_current = next;
+            self.smart_active = true;
+            let geometry = self.smart_profile()["geometry"].clone();
+            if let Err(error) = self.set_window_geometry(&geometry) {
+                self.smart_current = None;
+                self.smart_active = false;
+                self.smart_scheduler = Default::default();
+                if let Some((window, geometry)) = self.smart_restore.take() {
+                    self.window = window;
+                    self.apply_window();
+                    let _ = self.set_window_geometry(&geometry);
+                }
+                self.publish_smart();
+                return Err(error);
+            }
+        } else {
+            self.smart_active = false;
+            self.smart_current = None;
+            if let Some((window, geometry)) = self.smart_restore.take() {
+                self.window = window;
+                self.apply_window();
+                save_window(&self.paths.state, &self.window)?;
+                if let Err(error) = self.set_window_geometry(&geometry) {
+                    log::warn("smart", format_args!("restore_failed {error}"));
+                }
+            }
+        }
+        self.apply_window();
+        log::info(
+            "smart",
+            format_args!(
+                "active={} rule={:?} normal_visible={}",
+                self.smart_active, self.smart_current, self.window["visible"]
+            ),
+        );
+        self.publish_smart();
+        Ok(())
+    }
+    fn window_geometry(&self) -> Result<Value> {
+        let ptr = unsafe { ns_get_window_geometry() };
+        ensure!(!ptr.is_null(), "字幕窗体尚未创建");
+        let value: Value = serde_json::from_slice(unsafe { CStr::from_ptr(ptr).to_bytes() })?;
+        ensure!(
+            window_geometry::parse(&value).is_some(),
+            "无法读取字幕窗体位置"
+        );
+        Ok(value)
+    }
+    fn record_window_geometry(&mut self) -> Result<Value> {
+        let value = self.window_geometry()?;
+        let saved = window_geometry::saved(&value);
+        if self.smart_active {
+            let current = self.smart_current.clone();
+            if let Some(profile) = self.smart["profiles"].as_array_mut().and_then(|items| {
+                items
+                    .iter_mut()
+                    .find(|p| p["id"].as_str() == current.as_deref())
+            }) {
+                if profile["geometry"] != saved {
+                    profile["geometry"] = saved;
+                    save_setting(&self.paths.state, smart_launch::KEY, &self.smart)?;
+                    self.publish_smart();
+                }
+            }
+            self.publish(json!({"type":"windowGeometry","data":value}));
+            return Ok(value);
+        }
+        if self.window_geometry.as_ref() != Some(&saved) {
+            save_setting(&self.paths.state, window_geometry::STATE_KEY, &saved)?;
+            self.window_geometry = Some(saved);
+        }
+        self.publish(json!({"type":"windowGeometry","data":value}));
+        Ok(value)
+    }
+    fn set_window_geometry(&mut self, value: &Value) -> Result<Value> {
+        let rect = window_geometry::parse(value).context("无效的字幕窗体位置或尺寸")?;
+        let device = CString::new(rect.device)?;
+        ensure!(
+            unsafe {
+                ns_set_window_geometry(
+                    rect.monitor,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    device.as_ptr(),
+                )
+            },
+            "无法设置字幕窗体位置或尺寸"
+        );
+        self.record_window_geometry()
+    }
     fn publish(&mut self, mut message: Value) {
         if message["type"] == "style" {
             if let Some(url) = self.skins.desktop_font(&message["data"]) {
@@ -271,7 +439,8 @@ impl App {
         });
     }
     fn connect(&mut self) {
-        if let (Some(endpoint), Some(commands)) = (&self.endpoint, self.connection_commands.take()) {
+        if let (Some(endpoint), Some(commands)) = (&self.endpoint, self.connection_commands.take())
+        {
             let sender = self.notices.clone();
             connection::start(
                 endpoint.clone(),
@@ -303,7 +472,7 @@ impl App {
         let setting = |key, default| self.window[key].as_bool().unwrap_or(default);
         unsafe {
             ns_caption_options(
-                setting("visible", true),
+                self.smart_active || setting("visible", true),
                 setting("frame", false),
                 setting("taskbar", true),
                 setting("locked", false),
@@ -322,7 +491,11 @@ impl App {
         }));
     }
     fn complete_welcome(&mut self) -> Result<()> {
-        nowsub_state::set(&self.paths.state, nowsub_state::ONBOARDING_COMPLETE, json!(true))?;
+        nowsub_state::set(
+            &self.paths.state,
+            nowsub_state::ONBOARDING_COMPLETE,
+            json!(true),
+        )?;
         self.first_run = false;
         self.welcome_input = None;
         self.publish_welcome(None);
@@ -363,14 +536,24 @@ impl App {
             "vst3" => ".vst3",
             _ => return None,
         };
-        fs::read_dir(self.paths.runtime.join("effects")).ok()?
+        fs::read_dir(self.paths.runtime.join("effects"))
+            .ok()?
             .filter_map(|entry| {
                 let entry = entry.ok()?;
-                if !entry.file_type().ok()?.is_file() { return None; }
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
+                }
                 let name = entry.file_name();
-                let version = name.to_str()?.strip_prefix("NowSub-v")?.strip_suffix(extension)?;
+                let version = name
+                    .to_str()?
+                    .strip_prefix("NowSub-v")?
+                    .strip_suffix(extension)?;
                 let mut parts = version.split('.');
-                let version = [parts.next()?.parse::<u32>().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+                let version = [
+                    parts.next()?.parse::<u32>().ok()?,
+                    parts.next()?.parse().ok()?,
+                    parts.next()?.parse().ok()?,
+                ];
                 parts.next().is_none().then(|| (version, entry.path()))
             })
             .max_by_key(|(version, _)| *version)
@@ -496,7 +679,10 @@ impl App {
         }
         self.apply_saved_translation();
         for direction in self.translation_preferences.downloads.clone() {
-            let index = TRANSLATION_MODES.iter().position(|mode| *mode == direction).unwrap();
+            let index = TRANSLATION_MODES
+                .iter()
+                .position(|mode| *mode == direction)
+                .unwrap();
             let result = if self.translation_installed[index] {
                 self.finish_translation_download(index, true)
             } else if !self.service.external_translation(index) {
@@ -594,12 +780,20 @@ impl App {
         let sender = self.notices.clone();
         thread::spawn(move || {
             let manifest = format!("{SOURCE}version.json");
-            send_notice(&sender, Notice::UpdateChecked(automatic, updates::check(VERSION, &manifest)));
+            send_notice(
+                &sender,
+                Notice::UpdateChecked(automatic, updates::check(VERSION, &manifest)),
+            );
         });
     }
 
     fn receive(&mut self, event: Notice) {
         match event {
+            Notice::SmartFocus(matched) => {
+                if let Err(error) = self.smart_transition(matched) {
+                    log::warn("smart", format_args!("transition_failed {error}"));
+                }
+            }
             Notice::AutoUpdateCheck => {
                 if self.auto_updates {
                     self.check_updates(true);
@@ -613,22 +807,32 @@ impl App {
                         self.latest_update = Some(format!("v{version}"));
                         log::info("update", format_args!("available version={version}"));
                         if !automatic || self.auto_updates {
-                            self.status(&self.text("updateAvailable").replace("{version}", &format!("v{version}")));
+                            self.status(
+                                &self
+                                    .text("updateAvailable")
+                                    .replace("{version}", &format!("v{version}")),
+                            );
                         }
                     }
                     Ok(updates::Status::Current) => {
                         self.latest_update = None;
                         self.update_release = None;
-                        if !automatic { self.status_text("updateCurrent"); }
+                        if !automatic {
+                            self.status_text("updateCurrent");
+                        }
                     }
                     Ok(updates::Status::Unpublished) => {
                         self.latest_update = None;
                         self.update_release = None;
-                        if !automatic { self.status_text("updateUnpublished"); }
+                        if !automatic {
+                            self.status_text("updateUnpublished");
+                        }
                     }
                     Err(_) => {
                         log::warn("update", "check_failed");
-                        if !automatic { self.status_text("updateCheckFailed"); }
+                        if !automatic {
+                            self.status_text("updateCheckFailed");
+                        }
                     }
                 }
                 self.publish_update();
@@ -675,15 +879,29 @@ impl App {
                 self.translation_installed[index] = installed;
                 let operation = self.translation_busy[index].take();
                 if operation == Some(true) {
-                    if let Err(error) = self.finish_translation_download(index, installed && result.is_ok()) {
+                    if let Err(error) =
+                        self.finish_translation_download(index, installed && result.is_ok())
+                    {
                         self.status(&error.to_string());
                     }
                 }
                 if let Err(error) = result {
-                    log::error("translation", format_args!("module_change_failed direction={}", TRANSLATION_MODES[index]));
+                    log::error(
+                        "translation",
+                        format_args!(
+                            "module_change_failed direction={}",
+                            TRANSLATION_MODES[index]
+                        ),
+                    );
                     self.status(&error.to_string());
                 } else {
-                    log::info("translation", format_args!("module_change_complete direction={} installed={installed}", TRANSLATION_MODES[index]));
+                    log::info(
+                        "translation",
+                        format_args!(
+                            "module_change_complete direction={} installed={installed}",
+                            TRANSLATION_MODES[index]
+                        ),
+                    );
                 }
                 self.publish_translation_modules();
             }
@@ -697,7 +915,10 @@ impl App {
                 match result {
                     Ok(()) => self.status_text("translationReady"),
                     Err(error) => {
-                        log::warn("translation", format_args!("prepare_failed direction={}", TRANSLATION_MODES[index]));
+                        log::warn(
+                            "translation",
+                            format_args!("prepare_failed direction={}", TRANSLATION_MODES[index]),
+                        );
                         let mut remaining = self.translation_directions.clone();
                         remaining.retain(|mode| *mode != TRANSLATION_MODES[index]);
                         self.apply_translation(remaining);
@@ -765,6 +986,8 @@ impl App {
                         "skins",
                         "spout",
                         "spoutSize",
+                        "windowGeometry",
+                        "smartLaunch",
                     ]
                     .iter()
                     .filter_map(|key| self.snapshot.get(*key).cloned())
@@ -851,7 +1074,9 @@ impl App {
                 self.command(json!({"type":"set_input","id":input}));
             }
             "setTranslation" => {
-                let enabled = argument.as_bool().context(self.text("invalidTranslationState"))?;
+                let enabled = argument
+                    .as_bool()
+                    .context(self.text("invalidTranslationState"))?;
                 let directions = TRANSLATION_MODES
                     .into_iter()
                     .enumerate()
@@ -912,16 +1137,23 @@ impl App {
             }
             "openSkinLocation" => {
                 let id = argument.as_str().context(self.text("invalidSkin"))?;
-                let file = self.skins.package_path(id).context(self.text("unavailableSkinFile"))?;
+                let file = self
+                    .skins
+                    .package_path(id)
+                    .context(self.text("unavailableSkinFile"))?;
                 ensure!(reveal_file(file), "{}", self.text("unavailableSkinFile"));
             }
             "openHostEffect" if mode == 1 => {
-                let file = argument.as_str().and_then(|kind| self.host_effect(kind))
+                let file = argument
+                    .as_str()
+                    .and_then(|kind| self.host_effect(kind))
                     .context(self.text("unavailableHostEffect"))?;
                 ensure!(reveal_file(&file), "{}", self.text("unavailableHostEffect"));
             }
             "dragHostEffect" if mode == 1 => {
-                let file = self.host_effect("fx").context(self.text("unavailableHostEffect"))?;
+                let file = self
+                    .host_effect("fx")
+                    .context(self.text("unavailableHostEffect"))?;
                 let path = file.to_str().context(self.text("unavailableHostEffect"))?;
                 action(mode, 7, path);
             }
@@ -958,7 +1190,9 @@ impl App {
                 save_setting(&self.paths.state, "auto-check-updates", &json!(enabled))?;
                 self.auto_updates = enabled;
                 self.publish_update();
-                if enabled { self.check_updates(true); }
+                if enabled {
+                    self.check_updates(true);
+                }
             }
             "installUpdate" if mode == 1 && self.installed => {
                 if !self.checking_update && !self.downloading_update {
@@ -966,14 +1200,76 @@ impl App {
                     self.downloading_update = true;
                     self.publish_update();
                     let sender = self.notices.clone();
-                    thread::spawn(move || send_notice(&sender, Notice::UpdateDownloaded(updates::download(&release))));
+                    thread::spawn(move || {
+                        send_notice(
+                            &sender,
+                            Notice::UpdateDownloaded(updates::download(&release)),
+                        )
+                    });
                 }
             }
             "setCaptionGeometry" if mode == 0 => {
-                let [top, bottom, dot_x, dot_y] = serde_json::from_value::<[f64; 4]>(argument.clone())?;
-                ensure!([top, bottom, dot_x, dot_y].iter().all(|point| (0.0..=1.0).contains(point))
-                    && top < bottom, "无效的字幕范围");
+                let [top, bottom, dot_x, dot_y] =
+                    serde_json::from_value::<[f64; 4]>(argument.clone())?;
+                ensure!(
+                    [top, bottom, dot_x, dot_y]
+                        .iter()
+                        .all(|point| (0.0..=1.0).contains(point))
+                        && top < bottom,
+                    "无效的字幕范围"
+                );
                 unsafe { ns_caption_geometry(top, bottom, dot_x, dot_y) };
+            }
+            "getWindowGeometry" => return self.window_geometry(),
+            "validateSmartRule" if mode == 1 => {
+                let text = argument.as_str().context("规则必须是文本")?;
+                return match smart_launch::Rule::parse(text) {
+                    Ok(rule) => Ok(json!({"valid":true,"description":rule.description()})),
+                    Err(error) => Ok(json!({"valid":false,"error":format!("{error:#}")})),
+                };
+            }
+            "toggleSmartLaunchProfile" if mode == 1 => {
+                let id = argument.as_str().context("无效的规则 ID")?;
+                let config = smart_launch::toggle_profile(&self.smart, id)?;
+                return self.request(mode, "setSmartLaunch", &config);
+            }
+            "setSmartLaunch" if mode == 1 => {
+                smart_launch::validate(argument)?;
+                let old_geometry = self.smart_profile()["geometry"].clone();
+                save_setting(&self.paths.state, smart_launch::KEY, argument)?;
+                self.smart = argument.clone();
+                self.smart_enabled.store(
+                    self.smart["profiles"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["enabled"] == true),
+                    Ordering::Relaxed,
+                );
+                self.smart_transition(self.smart_focus.clone())?;
+                if self.smart_active && old_geometry != self.smart_profile()["geometry"] {
+                    let geometry = self.smart_profile()["geometry"].clone();
+                    self.set_window_geometry(&geometry)?;
+                }
+                self.publish_smart();
+            }
+            "setSmartSettingsPage" if mode == 1 => {
+                self.smart_settings_page = argument.as_bool().context("无效的页面状态")?;
+                self.smart_transition(self.smart_focus.clone())?;
+            }
+            "setWindowGeometry" if mode == 1 => {
+                if self.smart_active {
+                    ensure!(
+                        window_geometry::parse(argument).is_some(),
+                        "无效的字幕窗体位置或尺寸"
+                    );
+                    if let Some((_, geometry)) = &mut self.smart_restore {
+                        *geometry = argument.clone();
+                    }
+                    save_setting(&self.paths.state, window_geometry::STATE_KEY, argument)?;
+                    return Ok(argument.clone());
+                }
+                return self.set_window_geometry(argument);
             }
             "setWindow" => {
                 let changes = argument.as_object().context(self.text("invalidWindow"))?;
@@ -983,7 +1279,9 @@ impl App {
                         "visible" | "frame" | "taskbar" | "locked" | "clickThrough" | "topmost" => {
                             value.is_boolean()
                         }
-                        "opacity" => value.as_u64().is_some_and(|percent| (1..=100).contains(&percent)),
+                        "opacity" => value
+                            .as_u64()
+                            .is_some_and(|percent| (1..=100).contains(&percent)),
                         "background" => matches!(
                             value.as_str(),
                             Some("transparent" | "green" | "blue" | "black")
@@ -999,13 +1297,19 @@ impl App {
                 self.publish(json!({"type":"window","data":self.window}));
             }
             "copySource" => {
-                let endpoint = self.endpoint.as_ref().context(self.text("recognitionPreparing"))?;
+                let endpoint = self
+                    .endpoint
+                    .as_ref()
+                    .context(self.text("recognitionPreparing"))?;
                 let address = CString::new(address(endpoint, false))?;
                 let copied = unsafe { ns_copy_source(mode, address.as_ptr()) };
                 self.status_text(if copied { "sourceCopied" } else { "copyFailed" });
             }
             "addSourceToEdo" => {
-                let endpoint = self.endpoint.as_ref().context(self.text("recognitionPreparing"))?;
+                let endpoint = self
+                    .endpoint
+                    .as_ref()
+                    .context(self.text("recognitionPreparing"))?;
                 let link = CString::new(edo_add_source(endpoint))?;
                 ensure!(
                     unsafe { ns_open_link(mode, link.as_ptr()) },
@@ -1036,7 +1340,10 @@ impl App {
                 self.publish(json!({"type":"spoutSize","data":size}));
             }
             "openApiDocs" => {
-                let endpoint = self.endpoint.as_ref().context(self.text("recognitionPreparing"))?;
+                let endpoint = self
+                    .endpoint
+                    .as_ref()
+                    .context(self.text("recognitionPreparing"))?;
                 action(mode, 3, &address(endpoint, true));
             }
             "hideWindow" => action(mode, 0, ""),
@@ -1250,9 +1557,10 @@ fn option<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>> {
 fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     fs::create_dir_all(&paths.state)?;
     let explicit_skin = option(args, "--import-skin")?;
-    let positional_skin = args.first().map(String::as_str).filter(|arg| {
-        !arg.starts_with("--") && arg.to_ascii_lowercase().ends_with(".skin.nowsub")
-    });
+    let positional_skin = args
+        .first()
+        .map(String::as_str)
+        .filter(|arg| !arg.starts_with("--") && arg.to_ascii_lowercase().ends_with(".skin.nowsub"));
     let imported_skin = if let Some(requested_skin) = explicit_skin.or(positional_skin) {
         let file = fs::canonicalize(requested_skin).context("找不到要导入的皮肤文件")?;
         let path = CString::new(file.to_str().context("不支持的皮肤文件路径")?)?;
@@ -1345,7 +1653,9 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         .transpose()?
         .unwrap_or(45261);
     ensure!(port != 0, "--api-port 需要有效的端口。");
-    let endpoint = ws.map(Url::parse).transpose()
+    let endpoint = ws
+        .map(Url::parse)
+        .transpose()
         .context("请填写有效的 WebSocket 地址。")?
         .unwrap_or_else(|| local_endpoint(port));
     ensure!(
@@ -1362,14 +1672,21 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     let local = !demo && ws.is_none();
     let pcm = option(args, "--pcm-shared")?.map(str::to_owned);
     let audcore_input = option(args, "--audcore-input")?;
-    ensure!(audcore_input.is_none_or(nowsub_core::audcore_source), "无效的声核效果器音源");
+    ensure!(
+        audcore_input.is_none_or(nowsub_core::audcore_source),
+        "无效的声核效果器音源"
+    );
     let standalone = !demo && !host_input;
-    let first_run = local && standalone && nowsub_state::needs_onboarding(&paths.state)
-        .unwrap_or_else(|error| {
+    let first_run = local
+        && standalone
+        && nowsub_state::needs_onboarding(&paths.state).unwrap_or_else(|error| {
             log::warn("desktop", format_args!("welcome_state_unavailable {error}"));
             false
         });
-    log::info("desktop", format_args!("mode local={local} host_input={host_input} demo={demo}"));
+    log::info(
+        "desktop",
+        format_args!("mode local={local} host_input={host_input} demo={demo}"),
+    );
     let (commands, recv) = mpsc::channel();
     let (sender, pending) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1396,10 +1713,29 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         skins.import(source)?;
     }
     let installed = !demo && paths.runtime.join(".nowsub-installed").is_file();
-    let auto_updates = installed && nowsub_state::get(&paths.state, "auto-check-updates") == Some(Value::Bool(true));
+    let auto_updates = installed
+        && nowsub_state::get(&paths.state, "auto-check-updates") == Some(Value::Bool(true));
     let translation_installed = std::array::from_fn(|index| service.translation_installed(index));
     let translation_preferences = TranslationPreferences::load(&paths.state);
     let locale = UiLocale::resolve(language);
+    let saved_window_geometry = nowsub_state::get(&paths.state, window_geometry::STATE_KEY)
+        .filter(|value| window_geometry::parse(value).is_some());
+    let saved_smart = nowsub_state::get(&paths.state, smart_launch::KEY);
+    let smart = saved_smart
+        .clone()
+        .map(smart_launch::migrate)
+        .filter(|v| smart_launch::validate(v).is_ok())
+        .unwrap_or_else(smart_launch::defaults);
+    if saved_smart.as_ref().is_some_and(|v| v["version"] != 2) {
+        save_setting(&paths.state, smart_launch::KEY, &smart)?;
+    }
+    let smart_enabled = Arc::new(AtomicBool::new(
+        smart["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["enabled"] == true),
+    ));
     let mut app = App {
         paths,
         endpoint: (!local).then_some(endpoint),
@@ -1424,6 +1760,16 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         language: language.to_owned(),
         locale,
         window,
+        window_geometry: saved_window_geometry,
+        smart,
+        smart_enabled: smart_enabled.clone(),
+        smart_active: false,
+        smart_settings_page: false,
+        smart_current: None,
+        smart_scheduler: Default::default(),
+        smart_focus: Value::Null,
+        smart_clock: std::time::Instant::now(),
+        smart_restore: None,
         spout_enabled,
         snapshot: Default::default(),
         startup_status: None,
@@ -1437,6 +1783,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         update_release: None,
     };
     app.publish_desktop();
+    app.publish_smart();
     app.publish(json!({"type":"window","data":app.window}));
     app.publish_welcome(None);
     app.publish_update();
@@ -1469,6 +1816,28 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     let runtime = CString::new(app.paths.runtime.to_string_lossy().as_bytes())?;
     let state = CString::new(app.paths.state.to_string_lossy().as_bytes())?;
     let code = unsafe {
+        let sender = app.notices.clone();
+        let stopped = app.stop.clone();
+        thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                thread::sleep(std::time::Duration::from_millis(350));
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let matched = if smart_enabled.load(Ordering::Relaxed) {
+                    let ptr = ns_smart_focus();
+                    if ptr.is_null() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(CStr::from_ptr(ptr).to_bytes())
+                            .unwrap_or(Value::Null)
+                    }
+                } else {
+                    Value::Null
+                };
+                send_notice(&sender, Notice::SmartFocus(matched));
+            }
+        });
         ns_run(
             &mut app as *mut App as *mut c_void,
             runtime.as_ptr(),
@@ -1499,7 +1868,10 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
             .args(restart_args)
             .spawn()
             .context("无法重新启动 NowSub")?;
-        log::info("desktop", format_args!("restarted child_pid={}", child.id()));
+        log::info(
+            "desktop",
+            format_args!("restarted child_pid={}", child.id()),
+        );
     }
     Ok(code)
 }
@@ -1560,10 +1932,16 @@ fn asset(path: &str) -> Option<&'static [u8]> {
         "/spout.mjs" => include_bytes!("../../../web/spout.mjs"),
         "/protocol.mjs" => include_bytes!("../../../web/protocol.mjs"),
         "/renderer.mjs" => include_bytes!("../../../web/renderer.mjs"),
+        "/window-controls.mjs" => include_bytes!("../../../web/window-controls.mjs"),
+        "/smart-launch.mjs" => include_bytes!("../../../web/smart-launch.mjs"),
         "/loading-shader.mjs" => include_bytes!("../../../web/loading-shader.mjs"),
         "/caption-controls.mjs" => include_bytes!("../../../web/caption-controls.mjs"),
         "/balanced-lines.mjs" => include_bytes!("../../../web/balanced-lines.mjs"),
         "/settings.mjs" => include_bytes!("../../../web/settings.mjs"),
+        "/ui-appearance.mjs" => include_bytes!("../../../web/ui-appearance.mjs"),
+        "/range-wheel.mjs" => include_bytes!("../../../web/range-wheel.mjs"),
+        "/settings-design.mjs" => include_bytes!("../../../web/settings-design.mjs"),
+        "/settings-design.css" => include_bytes!("../../../web/settings-design.css"),
         "/first-run.css" => include_bytes!("../../../web/first-run.css"),
         "/input-devices.mjs" => include_bytes!("../../../web/input-devices.mjs"),
         "/skins.mjs" => include_bytes!("../../../web/skins.mjs"),
@@ -1577,7 +1955,11 @@ fn asset(path: &str) -> Option<&'static [u8]> {
 }
 
 #[no_mangle]
-unsafe extern "C" fn ns_asset(app: *mut c_void, path: *const c_char, size: *mut usize) -> *const u8 {
+unsafe extern "C" fn ns_asset(
+    app: *mut c_void,
+    path: *const c_char,
+    size: *mut usize,
+) -> *const u8 {
     if let Ok(path) = CStr::from_ptr(path).to_str() {
         let bytes = if path.starts_with("/skin-font/") {
             (&mut *app.cast::<App>()).skins.font_bytes(path)
@@ -1638,7 +2020,10 @@ unsafe extern "C" fn ns_spout_status(app: *mut c_void, name: *const c_char, fail
 
 #[no_mangle]
 extern "C" fn ns_log_webview_failure(mode: i32, code: u32) {
-    log::error("webview", format_args!("initialization_failed view={mode} hresult=0x{code:08X}"));
+    log::error(
+        "webview",
+        format_args!("initialization_failed view={mode} hresult=0x{code:08X}"),
+    );
 }
 
 #[no_mangle]
@@ -1654,9 +2039,35 @@ unsafe extern "C" fn ns_drain(app: *mut c_void) {
 }
 
 #[no_mangle]
+unsafe extern "C" fn ns_restore_window_geometry(app: *mut c_void) {
+    let app = &mut *app.cast::<App>();
+    if let Some(value) = app.window_geometry.clone() {
+        if let Err(error) = app.set_window_geometry(&value) {
+            log::warn(
+                "desktop",
+                format_args!("window_geometry_restore_failed {error}"),
+            );
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn ns_window_geometry_changed(app: *mut c_void) {
+    if let Err(error) = (&mut *app.cast::<App>()).record_window_geometry() {
+        log::warn(
+            "desktop",
+            format_args!("window_geometry_save_failed {error}"),
+        );
+    }
+}
+
+#[no_mangle]
 unsafe extern "C" fn ns_editing(app: *mut c_void, settings: bool, hover: bool) {
     let app = &mut *app.cast::<App>();
-    let previous = app.snapshot.get("editing").and_then(|value| value["data"]["settings"].as_bool());
+    let previous = app
+        .snapshot
+        .get("editing")
+        .and_then(|value| value["data"]["settings"].as_bool());
     if previous.unwrap_or(false) != settings {
         log::info("desktop", format_args!("settings_visible={settings}"));
     }
@@ -1711,18 +2122,51 @@ unsafe extern "C" fn ns_menu_items(
     ] {
         let on = app.window[key].as_bool().unwrap_or(default);
         add(1, app.text(key), "setWindow", json!({(key):!on}), on, true);
+        if key == "visible" {
+            for profile in app.smart["profiles"].as_array().into_iter().flatten() {
+                add(
+                    6,
+                    profile["name"].as_str().unwrap_or(""),
+                    "toggleSmartLaunchProfile",
+                    profile["id"].clone(),
+                    profile["enabled"] == true,
+                    true,
+                );
+            }
+        }
     }
     for key in ["transparent", "green", "blue", "black"] {
         let on = app.window["background"].as_str().unwrap_or("transparent") == key;
-        add(2, app.text(key), "setWindow", json!({"background":key}), on, true);
+        add(
+            2,
+            app.text(key),
+            "setWindow",
+            json!({"background":key}),
+            on,
+            true,
+        );
     }
     for &key in LANGUAGES {
-        add(3, app.text(key), "setLanguage", json!(key), key == app.language, true);
+        add(
+            3,
+            app.text(key),
+            "setLanguage",
+            json!(key),
+            key == app.language,
+            true,
+        );
     }
     for (id, label, selected) in app.skins.choices(&app.locale) {
         add(4, label, "selectSkin", json!(id), selected, true);
     }
-    add(4, &format!("{}…", app.text("importSkin")), "importSkin", Value::Null, false, true);
+    add(
+        4,
+        &format!("{}…", app.text("importSkin")),
+        "importSkin",
+        Value::Null,
+        false,
+        true,
+    );
     let translation_available = app.translation_available();
     add(
         5,
@@ -1733,7 +2177,9 @@ unsafe extern "C" fn ns_menu_items(
         true,
     );
     for direction in std::iter::once("yue-zh").chain(
-        TRANSLATION_MODES.into_iter().filter(|mode| *mode != "yue-zh"),
+        TRANSLATION_MODES
+            .into_iter()
+            .filter(|mode| *mode != "yue-zh"),
     ) {
         let index = TRANSLATION_MODES
             .iter()
@@ -1757,8 +2203,22 @@ unsafe extern "C" fn ns_menu_items(
                 && app.translation_busy[index].is_none(),
         );
     }
-    add(0, app.text("copySource"), "copySource", Value::Null, false, app.endpoint.is_some());
-    add(0, app.text("apiDocs"), "openApiDocs", Value::Null, false, app.endpoint.is_some());
+    add(
+        0,
+        app.text("copySource"),
+        "copySource",
+        Value::Null,
+        false,
+        app.endpoint.is_some(),
+    );
+    add(
+        0,
+        app.text("apiDocs"),
+        "openApiDocs",
+        Value::Null,
+        false,
+        app.endpoint.is_some(),
+    );
 }
 
 #[no_mangle]
@@ -1785,7 +2245,9 @@ unsafe extern "C" fn ns_restart(app: *mut c_void) {
 
 #[no_mangle]
 unsafe extern "C" fn ns_audcore_input(app: *mut c_void, source: *const c_char) -> bool {
-    CStr::from_ptr(source).to_str().is_ok_and(|source| (&mut *app.cast::<App>()).use_audcore_input(source))
+    CStr::from_ptr(source)
+        .to_str()
+        .is_ok_and(|source| (&mut *app.cast::<App>()).use_audcore_input(source))
 }
 
 #[no_mangle]

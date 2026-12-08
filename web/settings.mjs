@@ -1,9 +1,104 @@
-import { defaultStyle, mergeStyle } from './protocol.mjs';
+import { defaultStyle, mergeStyle, captionLayoutKey, readCaptionLayout } from './protocol.mjs';
 import { mountSkins } from './skins.mjs';
 import { mountInputDevices } from './input-devices.mjs';
+import { mountWindowControls, parseCaptionColor } from './window-controls.mjs';
+import { mountSmartLaunch } from './smart-launch.mjs';
+import { mountSettingsDesign } from './settings-design.mjs';
+import { mountRangeWheel } from './range-wheel.mjs';
 
 export function mountSettings(host) {
   document.body.append(document.querySelector('#settings').content.cloneNode(true));
+  const localLayout = readCaptionLayout();
+  const numberBindings = new Map();
+  let localBaseSize = 100;
+  const layoutPane = document.querySelector('#page-layout .sliders');
+  mountWindowControls(host);
+  const positionTicks = '<small style="grid-column:2;display:flex;justify-content:space-between;color:var(--muted)"><span>左100%</span><span>0</span><span>右100%</span></small>';
+  layoutPane.insertAdjacentHTML('afterbegin', `
+    <label class="setting-row setting-pair"><span>显示方式</span>
+      <select id="caption-row-count"><option value="single">单行（当前句）</option><option value="history-first">上行历史句＋下行当前句</option><option value="current-first">上行当前句＋下行历史句</option></select>
+    </label>
+    <label class="range-row"><span>两行间距</span><input id="caption-row-gap" type="range" min="0" max="100" step="1"><output for="caption-row-gap"></output></label>
+    <label class="range-row"><span>历史句字号</span><input id="caption-previous-size" type="range" min="1" max="150" step="1" value="100"><output for="caption-previous-size"></output></label>
+    <div class="setting-row setting-pair"><span>历史句对齐</span><div class="languages" role="group" aria-label="历史句对齐">
+      <label><input type="radio" name="history-align" value="left"><span>左对齐</span></label>
+      <label><input type="radio" name="history-align" value="center"><span>居中</span></label>
+      <label><input type="radio" name="history-align" value="right"><span>右对齐</span></label>
+    </div></div>
+    <label class="range-row" style="--range-value-width:8ch" title="偏移＝窗口宽度百分比＋像素；左为负，右为正。拖动调整百分比，滚轮调整像素"><span>历史句偏移</span><input id="caption-history-position" type="range" min="-100" max="100" step="1" value="0"><output for="caption-history-position" style="white-space:nowrap"></output>${positionTicks}</label>
+    <label class="range-row"><span>当前句字号</span><input id="caption-current-size" type="range" min="1" max="150" step="1" value="100"><output for="caption-current-size"></output></label>
+    <div class="setting-row setting-pair"><span>当前句对齐</span><div class="languages" role="group" aria-label="当前句对齐">
+      <label><input type="radio" name="current-align" value="left"><span>左对齐</span></label>
+      <label><input type="radio" name="current-align" value="center"><span>居中</span></label>
+      <label><input type="radio" name="current-align" value="right"><span>右对齐</span></label>
+    </div></div>
+    <label class="range-row" style="--range-value-width:8ch" title="偏移＝窗口宽度百分比＋像素；左为负，右为正。拖动调整百分比，滚轮调整像素"><span>当前句偏移</span><input id="caption-current-position" type="range" min="-100" max="100" step="1" value="0"><output for="caption-current-position" style="white-space:nowrap"></output>${positionTicks}</label>
+  `);
+  const rowCount = document.querySelector('#caption-row-count');
+  const rowGap = document.querySelector('#caption-row-gap');
+  const gapOutput = layoutPane.querySelector('output[for="caption-row-gap"]');
+  const previousSize = document.querySelector('#caption-previous-size');
+  const currentSize = document.querySelector('#caption-current-size');
+  const historyPosition = document.querySelector('#caption-history-position');
+  const currentPosition = document.querySelector('#caption-current-position');
+  const historyAlign = [...layoutPane.querySelectorAll('input[name="history-align"]')];
+  const currentAlign = [...layoutPane.querySelectorAll('input[name="current-align"]')];
+  document.querySelector('#size').closest('.range-row').hidden = true;
+  function refreshLocalLayout() {
+    rowCount.value = localLayout.rows === 1 ? 'single' : localLayout.order;
+    rowGap.value = String(localLayout.gap);
+    rowGap.disabled = localLayout.rows === 1;
+    gapOutput.textContent = `${localLayout.gap} px`;
+    previousSize.value = String(localLayout.previousSize ?? localBaseSize);
+    currentSize.value = String(localLayout.currentSize ?? localBaseSize);
+    previousSize.disabled = localLayout.rows === 1;
+    for (const [input, value] of [[historyPosition, localLayout.historyPosition], [currentPosition, localLayout.currentPosition]]) {
+      input.value = String(value);
+      const label = value === 0 ? '0' : `${value < 0 ? '左' : '右'}${Math.abs(value)}%`;
+      layoutPane.querySelector(`output[for="${input.id}"]`).textContent = label;
+      input.setAttribute('aria-valuetext', label);
+    }
+    for (const role of ['history','current']) {
+      const pixels = document.getElementById(`caption-${role}-offset-px`);
+      if (pixels) {
+        if (document.activeElement !== pixels) pixels.value = String(localLayout[`${role}OffsetPx`] ?? 0);
+        pixels.disabled = role === 'history' && localLayout.rows === 1;
+      }
+    }
+    historyPosition.disabled = localLayout.rows === 1;
+    for (const input of historyAlign) {
+      input.checked = input.value === localLayout.historyAlign;
+      input.disabled = localLayout.rows === 1;
+    }
+    for (const input of currentAlign) input.checked = input.value === localLayout.currentAlign;
+    layoutPane.querySelector('output[for="caption-previous-size"]').textContent = previousSize.value + '%';
+    layoutPane.querySelector('output[for="caption-current-size"]').textContent = currentSize.value + '%';
+    syncNumberInputs();
+  }
+  function saveLocalLayout() {
+    localLayout.rows = rowCount.value === 'single' ? 1 : 2;
+    if (localLayout.rows === 2) localLayout.order = rowCount.value;
+    localLayout.gap = Number(rowGap.value);
+    localLayout.previousSize = Number(previousSize.value);
+    localLayout.currentSize = Number(currentSize.value);
+    localLayout.historyPosition = Number(historyPosition.value);
+    localLayout.currentPosition = Number(currentPosition.value);
+    for (const role of ['history','current']) {
+      const pixels = document.getElementById(`caption-${role}-offset-px`);
+      if (pixels?.value.trim() && pixels.validity.valid) localLayout[`${role}OffsetPx`] = pixels.valueAsNumber;
+    }
+    localLayout.historyAlign = historyAlign.find(input => input.checked)?.value || 'center';
+    localLayout.currentAlign = currentAlign.find(input => input.checked)?.value || 'center';
+    localStorage.setItem(captionLayoutKey, JSON.stringify(localLayout));
+    refreshLocalLayout();
+  }
+  rowCount.addEventListener('change', saveLocalLayout);
+  rowGap.addEventListener('input', saveLocalLayout);
+  previousSize.addEventListener('input', saveLocalLayout);
+  currentSize.addEventListener('input', saveLocalLayout);
+  for (const input of [historyPosition, currentPosition]) input.addEventListener('input', saveLocalLayout);
+  for (const input of [...historyAlign, ...currentAlign]) input.addEventListener('change', saveLocalLayout);
+  refreshLocalLayout();
   const settingsPane = document.querySelector('.settings');
   let messages = {};
   const t = (key, fallback) => messages[key] ?? fallback;
@@ -155,8 +250,27 @@ export function mountSettings(host) {
     translationModules.set(direction, { input, button, status, download, progress, percentage, label, downloadLabel });
     button.addEventListener('click', () => void call(button.dataset.method, direction));
   }
+  for (const [id, key] of [['text-color','textColor'], ['outline-color','outlineColor']]) {
+    const picker=document.getElementById(id);
+    const text=document.createElement('input');text.type='text';text.id='caption-'+id;
+    text.placeholder='#FFFFFF 或 rgb(255,255,255)';text.spellcheck=false;
+    text.setAttribute('aria-label',key==='textColor'?'字体颜色 HEX / RGB':'描边颜色 HEX / RGB');
+    picker.after(text);
+  }
+  const colorFields = [['caption-text-color','textColor'],['caption-outline-color','outlineColor']].map(([id,key])=>({input:document.getElementById(id),key}));
+  for (const {input,key} of colorFields) {
+    const update = commit => {
+      const value = parseCaptionColor(input.value);
+      input.setCustomValidity(value ? '' : '请输入 HEX 颜色或 RGB，例如 #FFFFFF、rgb(255,255,255)。');
+      input.setAttribute('aria-invalid', String(!value));
+      if(value){changeStyle(key,value);if(commit)input.value=value}
+    };
+    input.addEventListener('input',()=>update(false));
+    input.addEventListener('change',()=>update(true));
+    input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();update(true);input.reportValidity()}});
+  }
   const controls = [...document.querySelectorAll('[data-style]')];
-  const colorFields = [...document.querySelectorAll('[data-style-color]')];
+  const nativeColorFields = [...document.querySelectorAll('[data-style-color]')];
   const fontMenu = document.querySelector('#font-override');
   let fontOverride = '';
   let savedFontOption;
@@ -258,7 +372,7 @@ export function mountSettings(host) {
     }
     return call(method, argument);
   }, t, named);
-  let style = { ...defaultStyle };
+  let style = {...defaultStyle};
   let patch = {};
   let frame = 0;
   let readInputs = false;
@@ -305,6 +419,84 @@ export function mountSettings(host) {
   function formatRange(input) {
     const output = input.parentElement.querySelector('output');
     if (output) output.value = input.value + input.dataset.unit;
+    syncNumberInput(input);
+  }
+
+  function syncNumberInput(range, force = false) {
+    const number = numberBindings.get(range);
+    if (!number) return;
+    number.disabled = range.disabled;
+    if ((force || document.activeElement !== number) && number.value !== range.value) number.value = range.value;
+  }
+
+  function syncNumberInputs() {
+    for (const range of numberBindings.keys()) syncNumberInput(range);
+  }
+
+  function mountNumberInputs() {
+    const units = { 'caption-row-gap': 'px', 'caption-previous-size': '%', 'caption-current-size': '%', 'caption-history-position': '%', 'caption-current-position': '%' };
+    for (const range of document.querySelectorAll('.settings input[type="range"]')) {
+      const row = range.closest('.range-row');
+      if (row.hidden) continue;
+      const output = row.querySelector('output');
+      if (output) output.hidden = true;
+      row.style.setProperty('--range-value-width', '12ch');
+      const existingNumber = row.querySelector('[data-range-value]');
+      const wrapper = existingNumber?.parentElement || document.createElement('span');
+      wrapper.style.cssText = 'grid-area:1/3;display:flex;align-items:center;gap:4px;min-width:0';
+      const number = existingNumber || document.createElement('input');
+      number.type = 'number';
+      number.id = range.id + '-number';
+      number.min = range.min; number.max = range.max; number.step = range.step || '1';
+      number.setAttribute('aria-label', row.querySelector(':scope > span, :scope > label')?.textContent || range.id);
+      number.style.cssText = 'width:100%;min-width:0;box-sizing:border-box;text-align:right;padding:4px 6px;color:var(--mint)';
+      const unit = document.createElement('small');
+      wrapper.replaceChildren();
+      unit.textContent = units[range.id] || range.dataset.unit || '';
+      unit.style.cssText = 'color:var(--muted);white-space:nowrap';
+      wrapper.append(number, unit); row.append(wrapper);
+      const positionRole = range.id.match(/^caption-(history|current)-position$/)?.[1];
+      if (positionRole) {
+        row.classList.add('position-row');
+        row.style.setProperty('--range-value-width', '25ch');
+        wrapper.classList.add('position-values');
+        number.setAttribute('aria-label', `${positionRole==='history'?'历史句':'当前句'}偏移百分比`);
+        const plus = document.createElement('small');plus.textContent='+';plus.setAttribute('aria-hidden','true');
+        const pixels = document.createElement('input');pixels.type='number';pixels.min='-32768';pixels.max='32768';pixels.step='1';
+        pixels.id=`caption-${positionRole}-offset-px`;pixels.value=String(localLayout[`${positionRole}OffsetPx`]??0);
+        pixels.setAttribute('aria-label',`${positionRole==='history'?'历史句':'当前句'}像素偏移（左负右正）`);
+        pixels.title='左移填负数，右移填正数；与百分比偏移相加';
+        const pxUnit=document.createElement('small');pxUnit.textContent='px';
+        wrapper.append(plus,pixels,pxUnit);
+        pixels.addEventListener('input',()=>{if(pixels.value.trim()&&pixels.validity.valid)saveLocalLayout();});
+        pixels.addEventListener('change',()=>{if(!pixels.value.trim()||!pixels.validity.valid)pixels.value=String(localLayout[`${positionRole}OffsetPx`]??0);});
+      }
+      numberBindings.set(range, number);
+      const apply = commit => {
+        if (!number.value.trim() || !Number.isFinite(number.valueAsNumber)) {
+          if (commit) syncNumberInput(range, true);
+          return;
+        }
+        if (!commit && !number.validity.valid) return;
+        const min = Number(range.min), max = Number(range.max), step = Number(range.step) || 1;
+        const bounded = Math.max(min, Math.min(max, number.valueAsNumber));
+        const precision = Math.min(12, (range.step.split('.')[1] || '').length);
+        const value = Math.max(min, Math.min(max, Number((min + Math.round((bounded - min) / step + 1e-9) * step).toFixed(precision))));
+        range.value = String(value);
+        range.dispatchEvent(new Event('input', { bubbles: true }));
+        if (commit) range.dispatchEvent(new Event('change', { bubbles: true }));
+        if (commit) syncNumberInput(range, true);
+      };
+      range.addEventListener('input', () => syncNumberInput(range, true));
+      number.addEventListener('input', () => apply(false));
+      number.addEventListener('change', () => apply(true));
+      number.addEventListener('blur', () => apply(true));
+      number.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); apply(true); number.blur(); }
+        if (event.key === 'Escape') { event.preventDefault(); syncNumberInput(range, true); number.blur(); }
+      });
+      syncNumberInput(range, true);
+    }
   }
 
   settingsPane.addEventListener('dblclick', event => {
@@ -323,6 +515,7 @@ export function mountSettings(host) {
   });
 
   function renderStyle() {
+    for(const {input,key} of colorFields)if(document.activeElement!==input){input.value=style[key]||defaultStyle[key];input.setCustomValidity('');input.setAttribute('aria-invalid','false')}
     for (const control of controls) {
       const key = control.dataset.style;
       if (dragging.has(key) || Object.hasOwn(patch, key)) continue;
@@ -332,7 +525,7 @@ export function mountSettings(host) {
       const number = control.parentElement.querySelector('[data-range-value]');
       if (number && document.activeElement !== number) number.value = control.value;
     }
-    for (const input of colorFields) {
+    for (const input of nativeColorFields) {
       const key = input.dataset.styleColor;
       if (!Object.hasOwn(patch, key) && input.value !== style[key]) input.value = style[key];
     }
@@ -355,7 +548,7 @@ export function mountSettings(host) {
     if (!frame) frame = requestAnimationFrame(flush);
   }
 
-  for (const input of colorFields) {
+  for (const input of nativeColorFields) {
     const key = input.dataset.styleColor;
     input.addEventListener('change', () => changeStyle(key, input.value));
   }
@@ -377,36 +570,33 @@ export function mountSettings(host) {
       changeStyle(key, key === 'size' ? value * defaultStyle.size / 100 : value);
       formatRange(control);
     });
-    const number = control.parentElement.querySelector('[data-range-value]');
-    if (!number) continue;
-    for (const attribute of ['min', 'max', 'step']) number[attribute] = control[attribute];
-    const syncNumber = () => { number.value = control.value; };
-    const applyNumber = () => {
-      if (!Number.isFinite(number.valueAsNumber)) return;
-      control.valueAsNumber = number.valueAsNumber;
-      control.dispatchEvent(new Event('input', { bubbles: true }));
-    };
-    control.addEventListener('input', syncNumber);
-    number.addEventListener('change', applyNumber);
-    number.addEventListener('blur', syncNumber);
-    number.addEventListener('keydown', event => {
-      if (event.key === 'Escape') syncNumber();
-      if (event.key === 'Escape' || event.key === 'Enter') {
-        event.preventDefault();
-        number.blur();
-      }
-    });
-    control.addEventListener('wheel', event => {
-      if (event.ctrlKey || event.deltaY === 0 || control.disabled) return;
-      event.preventDefault();
-      const previous = control.value;
-      if (event.deltaY < 0) control.stepUp();
-      else control.stepDown();
-      if (control.value !== previous) control.dispatchEvent(new Event('input', { bubbles: true }));
-    }, { passive: false });
+
   }
 
   renderStyle();
+  mountNumberInputs();
+  groupCaptionLayout();
+  refreshLocalLayout();
+  mountSmartLaunch(host);
+  mountRangeWheel(settingsPane);
+  mountSettingsDesign(host);
+
+  function groupCaptionLayout() {
+    const make = (title,ids,role) => {
+      const card=document.createElement('section');card.className='layout-card';card.dataset.layoutGroup=role;
+      const heading=document.createElement('h2');heading.textContent=title;card.append(heading);
+      const body=document.createElement('div');body.className='sliders';card.append(body);
+      for(const id of ids){const node=document.getElementById(id);if(!node)continue;const row=node.closest('.setting-row,.range-row');if(row)body.append(row)}
+      return card;
+    };
+    const common=make('通用排版',['caption-row-count','caption-row-gap','font-override','text-color','outline-color','caption-outline-width','letter-spacing','line-height','hold'],'general');
+    const history=make('历史句',['caption-previous-size','caption-history-position'],'history');
+    const current=make('当前句',['caption-current-size','caption-current-position'],'current');
+    history.querySelector('.sliders').insertBefore(historyAlign[0].closest('.setting-row'),historyPosition.closest('.range-row'));
+    current.querySelector('.sliders').insertBefore(currentAlign[0].closest('.setting-row'),currentPosition.closest('.range-row'));
+    layoutPane.append(common,history,current);
+    layoutPane.classList.add('layout-card-list');
+  }
 
   function showLanguage(value) {
     const tab = languageTabs.find(tab => tab.value === value);
@@ -533,6 +723,8 @@ export function mountSettings(host) {
     switch (message?.type) {
       case 'style':
         style = mergeStyle(style, payload);
+        localBaseSize = style.size / defaultStyle.size * 100;
+        refreshLocalLayout();
         if (fontOverride !== (message.fontOverride ?? '')) {
           fontOverride = message.fontOverride ?? '';
           showFontOverride();

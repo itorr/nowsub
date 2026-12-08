@@ -113,3 +113,80 @@ export function captionLines(data) {
   const count = placeholder && data.translation.count === 2 ? 2 : 1;
   return [original, ...Array(count).fill(placeholder ? original : '')];
 }
+
+// Rolling recognition history. Interim revisions belong to the current utterance;
+// late translation replies update their original slot instead of advancing history.
+export function createCaptionHistory() {
+  let previous, current, newest = -Infinity;
+  const reset = () => { previous = current = undefined; newest = -Infinity; };
+  const row = item => item ? [item.text, ...item.translations].filter(Boolean).join(' ｜ ') : '';
+  const snapshot = changed => ({ lines: [row(previous), row(current)], changed });
+  return {
+    reset,
+    accept(data, final) {
+      const text = captionText(data?.text).replace(/[\r\n]+/gu, ' ');
+      if (!text) { reset(); return snapshot(true); }
+      const id = Number.isFinite(data?.t0) ? data.t0 : null;
+      final = final || (id !== null && Number.isFinite(data?.dur));
+      const translated = [data?.translation?.text,
+        ...(Array.isArray(data?.translation?.additional) ? data.translation.additional.map(x => x?.text) : [])]
+        .map(captionText).filter(Boolean);
+      const item = { id, text, translations: translated, final };
+      if (id !== null && previous?.id === id) {
+        previous = item;
+        return snapshot(false);
+      }
+      if (id !== null && current?.id === id) {
+        current = item;
+        return snapshot(false);
+      }
+      if (id !== null && id < newest) return snapshot(false);
+      if (final && id === null && current?.final && current.text === text) {
+        current = item;
+        return snapshot(false);
+      }
+      if (current?.final) previous = current;
+      current = item;
+      if (id !== null) newest = Math.max(newest, id);
+      return snapshot(true);
+    },
+  };
+}
+
+export const captionLayoutKey = 'nowsub.local.caption-layout.v1';
+export function captionPosition(value, legacy) {
+  return Number.isFinite(value) ? Math.max(-100, Math.min(100, value)) : legacy === 'left' ? -100 : legacy === 'right' ? 100 : 0;
+}
+export function captionPixelOffset(value) {
+  return Number.isFinite(value) ? Math.max(-32768, Math.min(32768, Math.round(value))) : 0;
+}
+export function captionHorizontalOffset(width, percent, pixels) {
+  return width * captionPosition(percent) / 100 + captionPixelOffset(pixels);
+}
+function captionAnchor(value, align, version) {
+  const position = captionPosition(value, version === 2 ? undefined : align);
+  return version === 2 ? { align: ['left', 'right'].includes(align) ? align : 'center', position }
+    : { align: position === -100 ? 'left' : position === 100 ? 'right' : 'center', position: Math.abs(position) === 100 ? 0 : position / 2 };
+}
+export function readCaptionLayout() {
+  try {
+    const value = JSON.parse(localStorage.getItem(captionLayoutKey) || '{}');
+    const history = captionAnchor(value?.historyPosition, value?.historyAlign, value?.anchorOffsetVersion);
+    const current = captionAnchor(value?.currentPosition, value?.currentAlign, value?.anchorOffsetVersion);
+    return { anchorOffsetVersion: 2, rows: value?.rows === 1 ? 1 : 2,
+      order: value?.order === 'current-first' ? 'current-first' : 'history-first',
+      historyAlign: history.align, historyPosition: history.position,
+      currentAlign: current.align, currentPosition: current.position,
+      historyOffsetPx: captionPixelOffset(value?.historyOffsetPx),
+      currentOffsetPx: captionPixelOffset(value?.currentOffsetPx),
+      gap: Number.isFinite(value?.gap) ? Math.max(0, Math.min(100, value.gap)) : 2,
+      previousSize: Number.isFinite(value?.previousSize) ? Math.max(1, Math.min(150, value.previousSize)) : null,
+      currentSize: Number.isFinite(value?.currentSize) ? Math.max(1, Math.min(150, value.currentSize)) : null };
+  } catch { return { anchorOffsetVersion: 2, rows: 2, order: 'history-first', historyAlign: 'center', currentAlign: 'center', historyPosition: 0, currentPosition: 0, historyOffsetPx: 0, currentOffsetPx: 0, gap: 2, previousSize: null, currentSize: null }; }
+}
+
+export function arrangeCaptionRows(lines, layout) {
+  if (!lines.length) return [];
+  if (layout.rows === 1) return lines.slice(-1);
+  return layout.order === 'current-first' ? [...lines].reverse() : lines;
+}
