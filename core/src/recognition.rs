@@ -4,6 +4,7 @@ use libloading::Library;
 use nowsub_module_api::{AsrApi, Bytes, Handle, TranslationApi};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 #[derive(Clone, Deserialize)]
 pub struct Caption {
@@ -19,10 +20,13 @@ pub struct RecognizerModule {
     _library: Library,
     api: *const AsrApi,
 }
-pub struct Recognizer<'a> {
-    module: &'a RecognizerModule,
+pub struct Recognizer {
+    _module: Arc<RecognizerModule>,
     raw: Handle,
 }
+
+/// 云端识别放在独立的识别线程里串行调用，模块句柄可以跨线程移动。
+unsafe impl Send for Recognizer {}
 
 impl RecognizerModule {
     pub fn load(args: &Args) -> Result<Self> {
@@ -31,22 +35,25 @@ impl RecognizerModule {
         Ok(Self { _library, api })
     }
 
-    pub fn create(&self, args: &Args) -> Result<Recognizer<'_>> {
+    pub fn create(self: &Arc<Self>, args: &Args) -> Result<Recognizer> {
         let config = serde_json::to_vec(
             &json!({"model":args.model,"tokens":args.tokens,"language":args.sv_language(),
             "threads":args.num_threads,"use_itn":args.use_itn,"debug":args.debug}),
         )?;
         let raw = unsafe { ((*self.api).open)(Bytes::borrowed(&config)) };
         ensure!(!raw.is_null(), "识别模块初始化失败");
-        Ok(Recognizer { module: self, raw })
+        Ok(Recognizer {
+            _module: Arc::clone(self),
+            raw,
+        })
     }
 }
 
-impl Recognizer<'_> {
+impl Recognizer {
     pub fn transcribe(&self, rate: i32, samples: &[f32]) -> Option<Caption> {
         let mut result = Vec::new();
         unsafe {
-            ((*self.module.api).decode)(
+            ((*self._module.api).decode)(
                 self.raw,
                 samples.as_ptr(),
                 samples.len(),
@@ -59,9 +66,9 @@ impl Recognizer<'_> {
     }
 }
 
-impl Drop for Recognizer<'_> {
+impl Drop for Recognizer {
     fn drop(&mut self) {
-        unsafe { ((*self.module.api).close)(self.raw) }
+        unsafe { ((*self._module.api).close)(self.raw) }
     }
 }
 

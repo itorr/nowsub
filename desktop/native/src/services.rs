@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -64,6 +64,8 @@ pub struct Services {
     pcm: Option<String>,
     report: Reporter,
     closing: AtomicBool,
+    /// 切换引擎时递增；准备模型的旧任务发现代次过期后不会登记进程。
+    core_epoch: AtomicU64,
     core: Mutex<Option<Child>>,
     engines: [Mutex<Option<Child>>; PROVIDERS.len()],
 }
@@ -160,6 +162,7 @@ impl Services {
             pcm,
             report,
             closing: AtomicBool::new(false),
+            core_epoch: AtomicU64::new(0),
             core: Mutex::new(None),
             engines: std::array::from_fn(|_| Mutex::new(None)),
         })
@@ -168,12 +171,20 @@ impl Services {
         self: &Arc<Self>,
         complete: impl FnOnce(Result<u16>) + Send + 'static,
     ) {
+        let epoch = self.core_epoch.load(Ordering::SeqCst);
+        self.start_core_at(epoch, complete);
+    }
+    fn start_core_at(
+        self: &Arc<Self>,
+        epoch: u64,
+        complete: impl FnOnce(Result<u16>) + Send + 'static,
+    ) {
         let service = Arc::clone(self);
         thread::spawn(move || {
             if service.closing.load(Ordering::Relaxed) {
                 return;
             }
-            match service.launch_core() {
+            match service.launch_core(epoch) {
                 Ok(Some(output)) => complete(read_core_ready(output)),
                 Ok(None) => {}
                 Err(error) => {
@@ -188,13 +199,15 @@ impl Services {
         self: &Arc<Self>,
         complete: impl FnOnce(Result<u16>) + Send + 'static,
     ) {
+        // 代次在停掉当前进程之前递增：仍在准备模型的旧任务随后会自行放弃。
+        let epoch = self.core_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut core = self.core.lock().unwrap();
             stop(&mut core);
         }
-        self.start_core(complete);
+        self.start_core_at(epoch, complete);
     }
-    fn launch_core(&self) -> Result<Option<ChildStdout>> {
+    fn launch_core(&self, epoch: u64) -> Result<Option<ChildStdout>> {
         let program = std::env::current_exe()?;
         let engine = recognizer_engine(&self.paths.state);
         let models = models::recognition_for(&engine);
@@ -216,6 +229,10 @@ impl Services {
         };
         let mut core = self.core.lock().unwrap();
         if self.closing.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if epoch != self.core_epoch.load(Ordering::SeqCst) {
+            log::info("service", "core_epoch_superseded");
             return Ok(None);
         }
         let mut command = hidden(&program);
@@ -264,6 +281,12 @@ impl Services {
             command.env("NOWSUB_DESKTOP_INPUT_STATE", &self.paths.state);
         }
         let mut child = command.spawn().context("无法启动 NowSub 识别服务")?;
+        if epoch != self.core_epoch.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            log::info("service", "core_epoch_discarded");
+            return Ok(None);
+        }
         log::info("service", format_args!("spawned child_pid={} start_port={}", child.id(), self.port));
         let output = child.stdout.take().expect("识别服务已配置输出管道");
         *core = Some(child);
