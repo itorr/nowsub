@@ -32,6 +32,7 @@ if (settings) {
   } : undefined, Boolean(floating));
   let style = { ...defaultStyle };
   let lines = [];
+  let captionData;
   let skinPage;
   let fontOverride = null;
   let captionLanguage;
@@ -66,11 +67,11 @@ if (settings) {
     const remaining = (awaitingFinalTranslation ? Math.max(hold, translationGraceMs) : hold) - (Date.now() - arrived);
     if (!persistent && remaining <= 0) lines = [];
     const hasLines = lines.some(Boolean);
-    const preview = editing && (!hasLines || persistent);
+    const preview = editing && style.showPreview !== false && (!hasLines || persistent);
     const hasDirection = previewTranslation?.enabled
       && (previewTranslation.direction || previewTranslation.directions?.length);
     const sampleLanguage = previewLanguage === 'auto' && !hasDirection ? previewLocale : previewLanguage;
-    const visibleLines = loading ? [] : preview ? captionPreview(sampleLanguage, previewTranslation) : lines;
+    const visibleLines = loading ? [] : preview ? captionPreview(sampleLanguage, previewTranslation, style.translationMode) : lines;
     const placeholder = !preview && translationPlaceholder;
     const webDraws = webSkin?.(skinPage, {
       lines: visibleLines.filter(Boolean),
@@ -89,6 +90,7 @@ if (settings) {
     const data = message?.data;
     if (message?.type === 'style') {
       style = mergeStyle(replaceStyle ? defaultStyle : style, data);
+      if (captionData) lines = captionLines(captionData, style.translationMode);
       skinPage = message.web;
       fontOverride = message.fontOverride ?? null;
       redraw();
@@ -123,7 +125,8 @@ if (settings) {
       redrawControls();
       redraw();
     } else if (message?.type === 'caption') {
-      lines = captionLines(data);
+      captionData = data;
+      lines = captionLines(data, style.translationMode);
       captionLanguage = typeof data?.lang === 'string' ? data.lang : null;
       captionFinal = data?.final !== false && message.transient !== true;
       captionSequence++;

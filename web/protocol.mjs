@@ -1,6 +1,6 @@
 export const defaultStyle = Object.freeze({
   font: null, hue: 116, fontFile: null, backgroundImage: null, backgroundFill: false, backgroundScale: 1, backgroundInsets: null, backgroundSlices: null, terminal: false, size: 50, hold: 4, outline: 8, shadow: 55, blur: 5, distance: 3,
-  bubble: false, textColor: '#ffffff', outlineColor: '#000000', letterSpacing: 1.1, lineHeight: 1.18,
+  bubble: false, textColor: '#ffffff', outlineColor: '#000000', letterSpacing: 1.1, lineHeight: 1.18, translationMode: 'both', showPreview: true,
 });
 
 const limits = {
@@ -52,6 +52,10 @@ export function mergeStyle(current, update) {
       result[key] = update[key].toLowerCase();
     }
   }
+  if (update.translationMode === 'both' || update.translationMode === 'source' || update.translationMode === 'target') {
+    result.translationMode = update.translationMode;
+  }
+  if (typeof update.showPreview === 'boolean') result.showPreview = update.showPreview;
   return result;
 }
 
@@ -84,7 +88,7 @@ const previewText = {
   ko: '실시간 자막 미리보기',
 };
 
-export function captionPreview(language, translation) {
+export function captionPreview(language, translation, mode = 'both') {
   const directions = Array.isArray(translation?.directions) ? translation.directions
     : typeof translation?.direction === 'string' ? [translation.direction] : [];
   const pairs = directions.filter(direction => typeof direction === 'string').map(direction => direction.split('-'));
@@ -94,6 +98,8 @@ export function captionPreview(language, translation) {
     ? pairs.filter(([from]) => from === source).map(([, to]) => to)
     : [{ zh: 'ja', ja: 'zh', yue: 'zh', en: 'zh' }[source]];
   const translated = targets.map(target => previewText[target]).filter(Boolean);
+  if (mode === 'source') return [previewText[source]];
+  if (mode === 'target') return translated;
   return [previewText[source], ...(translated.length ? translated : [''])];
 }
 
@@ -101,10 +107,17 @@ function captionText(text) {
   return typeof text === 'string' ? text.trim().slice(0, 4096) : '';
 }
 
-export function captionLines(data) {
+export function captionLines(data, mode = 'both') {
   const original = captionText(data?.text);
   const translated = captionText(data?.translation?.text);
   const placeholder = data?.translation?.pending === true || data?.translation?.unavailable === true;
+  if (mode === 'source') return [original];
+  if (mode === 'target') {
+    if (!translated) return [];
+    const additional = data.translation.additional;
+    const other = Array.isArray(additional) ? captionText(additional[0]?.text) : '';
+    return other ? [translated, other] : [translated];
+  }
   if (translated) {
     const additional = data.translation.additional;
     const other = Array.isArray(additional) ? captionText(additional[0]?.text) : '';

@@ -215,5 +215,10 @@
   "invalidSkin": ["无效的皮肤", "スキンが無効です", "Invalid skin", "外觀無效", "올바르지 않은 스킨입니다"],
   "unavailableSkinLink": ["皮肤链接不可用", "スキンのリンクを開けません", "Skin link is unavailable", "外觀連結無法開啟", "스킨 링크를 열 수 없습니다"],
   "invalidWindow": ["无效的窗体设置。", "ウィンドウ設定が無効です。", "Invalid window setting.", "視窗設定無效。", "올바르지 않은 창 설정입니다."],
-  "unsupportedCommand": ["不支持的窗口命令。", "未対応のウィンドウ操作です。", "Unsupported window command.", "呢個視窗操作未受支援。", "지원되지 않는 창 명령입니다."]
+  "unsupportedCommand": ["不支持的窗口命令。", "未対応のウィンドウ操作です。", "Unsupported window command.", "呢個視窗操作未受支援。", "지원되지 않는 창 명령입니다."],
+  "captionDisplay": ["字幕显示", "字幕表示", "Caption display", "字幕顯示", "자막 표시"],
+  "captionBoth": ["同时显示", "原文と訳文", "Original + translation", "同時顯示", "원문 + 번역"],
+  "captionSource": ["仅原文", "原文のみ", "Original only", "只顯示原文", "원문만"],
+  "captionTarget": ["仅译文", "訳文のみ", "Translation only", "只顯示譯文", "번역만"],
+  "captionPreview": ["显示字幕预览", "字幕プレビューを表示", "Show caption preview", "顯示字幕預覽", "자막 미리보기 표시"]
 }

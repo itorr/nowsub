@@ -158,6 +158,8 @@ export function mountSettings(host) {
   const controls = [...document.querySelectorAll('[data-style]')];
   const colorFields = [...document.querySelectorAll('[data-style-color]')];
   const fontMenu = document.querySelector('#font-override');
+  const captionDisplay = document.querySelector('#caption-display');
+  const captionPreview = document.querySelector('#caption-preview');
   let fontOverride = '';
   let savedFontOption;
 
@@ -183,6 +185,12 @@ export function mountSettings(host) {
     await call('setStyle', { fontOverride: fontMenu.value || null });
     showFontOverride();
     fontMenu.disabled = false;
+  });
+  captionDisplay.addEventListener('change', () => {
+    void call('setStyle', { translationMode: captionDisplay.value });
+  });
+  captionPreview.addEventListener('change', () => {
+    void call('setStyle', { showPreview: captionPreview.checked });
   });
   const setSkinAccent = hue => document.body.style.setProperty('--skin-hue', String(hue * 360 / 256));
   const navigation = document.querySelector('.settings-nav');
@@ -332,6 +340,9 @@ export function mountSettings(host) {
       const number = control.parentElement.querySelector('[data-range-value]');
       if (number && document.activeElement !== number) number.value = control.value;
     }
+    const mode = style.translationMode ?? 'both';
+    if (captionDisplay.value !== mode) captionDisplay.value = mode;
+    captionPreview.checked = style.showPreview !== false;
     for (const input of colorFields) {
       const key = input.dataset.styleColor;
       if (!Object.hasOwn(patch, key) && input.value !== style[key]) input.value = style[key];

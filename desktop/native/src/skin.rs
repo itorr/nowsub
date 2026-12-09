@@ -411,6 +411,8 @@ impl Library {
         ensure!(
             changes.iter().all(|(key, value)| match key.as_str() {
                 "fontOverride" => value.is_null() || valid_font_override(value),
+                "translationMode" => matches!(value.as_str(), Some("both" | "source" | "target")),
+                "showPreview" => value.is_boolean(),
                 "size" => within(value, 25., 75.),
                 key if TEXT_OVERRIDES.contains(&key) => value.is_null() || valid_style(key, value),
                 _ => shared_layout(key) && valid_style(key, value),
@@ -466,6 +468,11 @@ impl Library {
                 }
             }
         }
+        style["translationMode"] = match self.settings["layout"]["translationMode"].as_str() {
+            Some(mode @ ("both" | "source" | "target")) => json!(mode),
+            _ => json!("both"),
+        };
+        style["showPreview"] = json!(self.settings["layout"]["showPreview"].as_bool().unwrap_or(true));
         for (key, default) in LAYOUT {
             let value = &self.settings["layout"][key];
             style[key] = if key == "size" && value.as_f64().is_some() && !within(value, 25., 75.) {
@@ -1018,6 +1025,14 @@ mod tests {
         assert_eq!(library.style()["size"], 75.0);
         assert!(library.update_style(&json!({"size":24.5})).is_err());
         assert!(library.update_style(&json!({"size":75.5})).is_err());
+        assert_eq!(library.style()["translationMode"], "both");
+        assert!(library.update_style(&json!({"translationMode":"source"})).is_ok());
+        assert_eq!(library.style()["translationMode"], "source");
+        assert!(library.update_style(&json!({"translationMode":"invalid"})).is_err());
+        assert_eq!(library.style()["showPreview"], true);
+        assert!(library.update_style(&json!({"showPreview":false})).is_ok());
+        assert_eq!(library.style()["showPreview"], false);
+        assert!(library.update_style(&json!({"showPreview":"no"})).is_err());
         assert_eq!(library.style()["shadow"], 55);
         library.install_bundled(&root, "1.0.0")?;
         library.install_bundled(&root, "1.0.0")?;

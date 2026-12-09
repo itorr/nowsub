@@ -27,6 +27,8 @@ pub struct CaptionStyle {
     distance: f64,
     letter_spacing: f64,
     line_height: f64,
+    translation_mode: String,
+    show_preview: bool,
     text_color: String,
     outline_color: String,
 }
@@ -52,6 +54,8 @@ impl Default for CaptionStyle {
             distance: 3.0,
             letter_spacing: 1.1,
             line_height: 1.18,
+            translation_mode: "both".into(),
+            show_preview: true,
             text_color: "#ffffff".into(),
             outline_color: "#000000".into(),
         }
@@ -145,6 +149,17 @@ impl CaptionStyle {
             }) {
                 self.background_image = Some(url.into());
             }
+        }
+        if let Some(value) = patch.get("translationMode") {
+            if let Some(mode) = value
+                .as_str()
+                .filter(|mode| matches!(*mode, "both" | "source" | "target"))
+            {
+                self.translation_mode = mode.into();
+            }
+        }
+        if let Some(value) = patch["showPreview"].as_bool() {
+            self.show_preview = value;
         }
         for (key, field, min, max) in [
             ("size", &mut self.size, 12.0, 150.0),
@@ -268,6 +283,11 @@ mod tests {
         assert!(style.apply(
             &json!({"size": 999, "font": "Arial", "textColor": "#AA7702", "terminal": true})
         ));
+        assert!(style.apply(&json!({"translationMode": "target"})));
+        assert!(!style.apply(&json!({"translationMode": "invalid"})));
+        style.save_pending(true);
+        assert!(style.apply(&json!({"showPreview": false})));
+        assert!(!style.apply(&json!({"showPreview": "no"})));
         style.save_pending(true);
         assert!(style.apply(&json!({"hold": 0.75, "font": null, "outlineColor": "inherit"})));
         style.save_pending(true);
@@ -285,6 +305,8 @@ mod tests {
         assert_eq!(loaded.value.text_color, "#aa7702");
         assert_eq!(loaded.value.outline_color, "#000000");
         assert!(loaded.value.terminal);
+        assert_eq!(loaded.value.translation_mode, "target");
+        assert!(!loaded.value.show_preview);
         assert_eq!(loaded.value.letter_spacing, 1.18);
         assert_eq!(loaded.value.line_height, 1.4);
         fs::remove_file(directory.join("nowsub.json")).unwrap();
