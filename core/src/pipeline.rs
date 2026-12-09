@@ -3,7 +3,7 @@
 //! 用 sherpa VAD 的分段能力切 final：VAD 完结一段 → 跑识别发 final（带 t0/dur）。
 //! 说话期间每 interim_every_ms 把当前缓冲整体跑一次识别，发 transient interim。
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,7 +12,7 @@ use crate::segmentation::Segmentation;
 use crate::ws::{Broadcast, LanguageSelection, LanguageState, WsHandle};
 use crate::{
     audio::InputModule,
-    recognition::{RecognizerModule, Translator},
+    recognition::{Caption, Recognizer, RecognizerModule, Translator},
     vad,
 };
 use crate::{control::Command, input_control::Inputs};
@@ -82,6 +82,7 @@ pub fn run(
     let engine = match args.recognizer.as_str() {
         "sensevoice" => "sensevoice",
         "volcengine" => "volcengine",
+        "tencent" => "tencent",
         _ => "custom",
     };
     log::info("recognition", format_args!("loading engine={engine}"));
@@ -109,7 +110,7 @@ pub fn run(
         }
     };
     let mut vad = vad::create(args, vad_timing)?;
-    let recognizer = RecognizerModule::load(args)?;
+    let recognizer = Arc::new(RecognizerModule::load(args)?);
     let mut translator = Translator::load(args)?;
     let mut translation_target = args
         .target_language
@@ -187,9 +188,19 @@ pub fn run(
     ready();
 
     let language_state = || language.map(LanguageSelection::get);
+    let local_recognizer = !matches!(args.recognizer.as_str(), "volcengine" | "tencent");
+    // 云端引擎的 final 识别在独立线程中串行执行，采集和分段循环只负责排队。
+    let mut local_profiles = None;
+    let cloud = if local_recognizer {
+        local_profiles = Some(profiles);
+        None
+    } else {
+        Some(CloudRecognizer::spawn(profiles))
+    };
     let transcribe = |samples: &[f32]| loop {
         let state = language_state();
         let index = state.map_or(0, LanguageState::index);
+        let profiles = local_profiles.as_ref().expect("本机识别器已就绪");
         let result = profiles[index].transcribe(16000, samples);
         if state == language_state() || stop.load(Ordering::Relaxed) {
             break (state, result);
@@ -278,6 +289,28 @@ pub fn run(
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
+        }
+        // 云端识别结果由独立线程完成，这里只负责按到达顺序发送。
+        if let Some(cloud) = &cloud {
+            for done in cloud.done.try_iter() {
+                if let Some(p) = done.caption {
+                    send(
+                        Broadcast {
+                            translation: None,
+                            text: p.text,
+                            lang: p.lang,
+                            final_: true,
+                            emotion: p.emotion,
+                            event: p.event,
+                            t0: Some(done.t0),
+                            dur: Some(done.dur),
+                        },
+                        done.state,
+                        translator.as_ref(),
+                        &translation_target,
+                    );
+                }
+            }
         }
         let mut input_reset = false;
         if aud_io.is_some() && (watch.as_ref().is_some_and(|watch| watch.take_changed())
@@ -402,7 +435,6 @@ pub fn run(
 
         // interim：说话期间周期性整体重算
         let mut forced_text_cut: Option<Vec<f32>> = None;
-        let local_recognizer = args.recognizer != "volcengine";
         let elapsed_ms = if speech_started { now_ms().saturating_sub(utt_start_wall_ms) } else { 0 };
         let interim_due = local_recognizer && options.interim_ms != 0
             && (last_interim.elapsed() >= Duration::from_millis(options.interim_ms)
@@ -492,22 +524,33 @@ pub fn run(
 
                 let dur = (seg_samples.len() as f64 / 16000.0 * 1000.0) as i64;
                 if dur >= vad_timing.min_speech_ms as i64 && rms_ok(&seg_samples, options.min_rms as f32) {
-                    if let (decoded_language, Some(p)) = transcribe(&seg_samples) {
-                        send(
-                            Broadcast {
-                                translation: None,
-                                text: p.text,
-                                lang: p.lang,
-                                final_: true,
-                                emotion: p.emotion,
-                                event: p.event,
-                                t0: Some(utt_start_wall_ms),
-                                dur: Some(dur),
-                            },
-                            decoded_language,
-                            translator.as_ref(),
-                            &translation_target,
-                        );
+                    if local_recognizer {
+                        if let (decoded_language, Some(p)) = transcribe(&seg_samples) {
+                            send(
+                                Broadcast {
+                                    translation: None,
+                                    text: p.text,
+                                    lang: p.lang,
+                                    final_: true,
+                                    emotion: p.emotion,
+                                    event: p.event,
+                                    t0: Some(utt_start_wall_ms),
+                                    dur: Some(dur),
+                                },
+                                decoded_language,
+                                translator.as_ref(),
+                                &translation_target,
+                            );
+                        }
+                    } else if let Some(cloud) = &cloud {
+                        let state = language_state();
+                        cloud.submit(RecognitionJob {
+                            index: state.map_or(0, LanguageState::index),
+                            samples: seg_samples,
+                            t0: utt_start_wall_ms,
+                            dur,
+                            state,
+                        });
                     }
                 }
             } else {
@@ -523,6 +566,53 @@ pub fn run(
 
     log::info("recognition", format_args!("pipeline_stopped finals_since_report={finals} translation_unavailable={unavailable}"));
     Ok(())
+}
+
+struct RecognitionJob {
+    index: usize,
+    samples: Vec<f32>,
+    t0: i64,
+    dur: i64,
+    state: Option<LanguageState>,
+}
+
+struct RecognitionDone {
+    caption: Option<Caption>,
+    t0: i64,
+    dur: i64,
+    state: Option<LanguageState>,
+}
+
+/// 云端识别的工作线程：模块的 decode 是同步 HTTP/WebSocket 调用，放到独立线程后
+/// 采集和 VAD 循环不会被网络等待堵住。请求按 FIFO 串行处理，结果顺序与字幕顺序一致。
+struct CloudRecognizer {
+    jobs: Sender<RecognitionJob>,
+    done: Receiver<RecognitionDone>,
+}
+
+impl CloudRecognizer {
+    fn spawn(profiles: Vec<Recognizer>) -> Self {
+        let (jobs, job_rx) = std::sync::mpsc::channel::<RecognitionJob>();
+        let (done_tx, done) = std::sync::mpsc::channel::<RecognitionDone>();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let result = RecognitionDone {
+                    caption: profiles[job.index].transcribe(16000, &job.samples),
+                    t0: job.t0,
+                    dur: job.dur,
+                    state: job.state,
+                };
+                if done_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { jobs, done }
+    }
+
+    fn submit(&self, job: RecognitionJob) {
+        let _ = self.jobs.send(job);
+    }
 }
 
 #[cfg(test)]

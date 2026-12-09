@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "desktop/native", "state", "input-api", "inputs/aud-io", "inputs/device", "inputs/pcm", "recognizers/sensevoice", "recognizers/volcengine", "translations/local"]
+members = ["core", "desktop/native", "state", "input-api", "inputs/aud-io", "inputs/device", "inputs/pcm", "recognizers/sensevoice", "recognizers/tencent", "recognizers/volcengine", "translations/local"]
 resolver = "2"
 
 [profile.release]

@@ -80,7 +80,7 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result
 /// 离线自检：读 wav 跑一次识别，打印结果后退出。不需要麦克风/WS。
 fn test_wav(args: &Args, path: &str) -> anyhow::Result<()> {
     use anyhow::anyhow;
-    let plugin = recognition::RecognizerModule::load(args)?;
+    let plugin = Arc::new(recognition::RecognizerModule::load(args)?);
     let rec = plugin.create(args)?;
     let wave = sherpa_onnx::Wave::read(path).ok_or_else(|| anyhow!("读取 wav 失败: {path}"))?;
     let sr = wave.sample_rate();

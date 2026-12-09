@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -18,6 +18,39 @@ use nowsub_state::log;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub type Reporter = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+pub const RECOGNIZER_KEY: &str = "recognizer";
+pub const TENCENT_SECRET_ID_KEY: &str = "tencent-secret-id";
+pub const TENCENT_SECRET_KEY_KEY: &str = "tencent-secret-key";
+
+pub fn recognizer_engine(state: &Path) -> String {
+    match nowsub_state::get(state, RECOGNIZER_KEY)
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .as_deref()
+    {
+        Some("tencent") => "tencent".to_owned(),
+        _ => "sensevoice".to_owned(),
+    }
+}
+
+/// 设置页保存的密钥优先，环境变量作为开发时的后备。
+pub fn tencent_credentials(state: &Path) -> (Option<String>, Option<String>) {
+    let read = |key: &str, env: &str| {
+        nowsub_state::get(state, key)
+            .and_then(|value| value.as_str().map(|value| value.trim().to_owned()))
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::var(env)
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+            })
+    };
+    (
+        read(TENCENT_SECRET_ID_KEY, "NOWSUB_TENCENT_SECRET_ID"),
+        read(TENCENT_SECRET_KEY_KEY, "NOWSUB_TENCENT_SECRET_KEY"),
+    )
+}
 
 #[derive(Clone)]
 pub struct Paths {
@@ -31,6 +64,8 @@ pub struct Services {
     pcm: Option<String>,
     report: Reporter,
     closing: AtomicBool,
+    /// 切换引擎时递增；准备模型的旧任务发现代次过期后不会登记进程。
+    core_epoch: AtomicU64,
     core: Mutex<Option<Child>>,
     engines: [Mutex<Option<Child>>; PROVIDERS.len()],
 }
@@ -127,6 +162,7 @@ impl Services {
             pcm,
             report,
             closing: AtomicBool::new(false),
+            core_epoch: AtomicU64::new(0),
             core: Mutex::new(None),
             engines: std::array::from_fn(|_| Mutex::new(None)),
         })
@@ -135,12 +171,20 @@ impl Services {
         self: &Arc<Self>,
         complete: impl FnOnce(Result<u16>) + Send + 'static,
     ) {
+        let epoch = self.core_epoch.load(Ordering::SeqCst);
+        self.start_core_at(epoch, complete);
+    }
+    fn start_core_at(
+        self: &Arc<Self>,
+        epoch: u64,
+        complete: impl FnOnce(Result<u16>) + Send + 'static,
+    ) {
         let service = Arc::clone(self);
         thread::spawn(move || {
             if service.closing.load(Ordering::Relaxed) {
                 return;
             }
-            match service.launch_core() {
+            match service.launch_core(epoch) {
                 Ok(Some(output)) => complete(read_core_ready(output)),
                 Ok(None) => {}
                 Err(error) => {
@@ -150,9 +194,23 @@ impl Services {
             }
         });
     }
-    fn launch_core(&self) -> Result<Option<ChildStdout>> {
+    /// 切换识别引擎时先停掉旧服务，再按新设置启动。
+    pub fn restart_core(
+        self: &Arc<Self>,
+        complete: impl FnOnce(Result<u16>) + Send + 'static,
+    ) {
+        // 代次在停掉当前进程之前递增：仍在准备模型的旧任务随后会自行放弃。
+        let epoch = self.core_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut core = self.core.lock().unwrap();
+            stop(&mut core);
+        }
+        self.start_core_at(epoch, complete);
+    }
+    fn launch_core(&self, epoch: u64) -> Result<Option<ChildStdout>> {
         let program = std::env::current_exe()?;
-        let models = models::recognition();
+        let engine = recognizer_engine(&self.paths.state);
+        let models = models::recognition_for(&engine);
         if !download::present_cached(&self.paths.state, &models) {
             (self.report)("recognitionPreparing");
             download::run_cached(
@@ -173,6 +231,10 @@ impl Services {
         if self.closing.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        if epoch != self.core_epoch.load(Ordering::SeqCst) {
+            log::info("service", "core_epoch_superseded");
+            return Ok(None);
+        }
         let mut command = hidden(&program);
         command
             .current_dir(&model_directory)
@@ -183,11 +245,28 @@ impl Services {
                 "1",
                 "--port",
                 &self.port.to_string(),
-            ])
-            .arg("--model")
-            .arg(model_filename("sense-voice/model.int8.onnx")?)
-            .arg("--tokens")
-            .arg(model_filename("sense-voice/tokens.txt")?)
+            ]);
+        if engine == "tencent" {
+            ensure!(
+                self.paths.runtime.join("modules/tencent.asr.nowsub").is_file(),
+                "缺少腾讯云识别组件"
+            );
+            let (secret_id, secret_key) = tencent_credentials(&self.paths.state);
+            let secret_id = secret_id.context("请先在设置中填写腾讯云 SecretId")?;
+            let secret_key = secret_key.context("请先在设置中填写腾讯云 SecretKey")?;
+            command
+                .arg("--recognizer")
+                .arg("tencent")
+                .env("NOWSUB_TENCENT_SECRET_ID", secret_id)
+                .env("NOWSUB_TENCENT_SECRET_KEY", secret_key);
+        } else {
+            command
+                .arg("--model")
+                .arg(model_filename("sense-voice/model.int8.onnx")?)
+                .arg("--tokens")
+                .arg(model_filename("sense-voice/tokens.txt")?);
+        }
+        command
             .arg("--vad-model")
             .arg(model_filename("silero_vad.onnx")?)
             .arg("--runtime")
@@ -202,6 +281,12 @@ impl Services {
             command.env("NOWSUB_DESKTOP_INPUT_STATE", &self.paths.state);
         }
         let mut child = command.spawn().context("无法启动 NowSub 识别服务")?;
+        if epoch != self.core_epoch.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            log::info("service", "core_epoch_discarded");
+            return Ok(None);
+        }
         log::info("service", format_args!("spawned child_pid={} start_port={}", child.id(), self.port));
         let output = child.stdout.take().expect("识别服务已配置输出管道");
         *core = Some(child);

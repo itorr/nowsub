@@ -1,6 +1,7 @@
 /target/
 /build/
 /dist/
+nowsub-data/
 **/bin/
 **/obj/
 /models/

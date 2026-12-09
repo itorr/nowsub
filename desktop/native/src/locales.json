@@ -215,5 +215,22 @@
   "invalidSkin": ["无效的皮肤", "スキンが無効です", "Invalid skin", "外觀無效", "올바르지 않은 스킨입니다"],
   "unavailableSkinLink": ["皮肤链接不可用", "スキンのリンクを開けません", "Skin link is unavailable", "外觀連結無法開啟", "스킨 링크를 열 수 없습니다"],
   "invalidWindow": ["无效的窗体设置。", "ウィンドウ設定が無効です。", "Invalid window setting.", "視窗設定無效。", "올바르지 않은 창 설정입니다."],
-  "unsupportedCommand": ["不支持的窗口命令。", "未対応のウィンドウ操作です。", "Unsupported window command.", "呢個視窗操作未受支援。", "지원되지 않는 창 명령입니다."]
+  "unsupportedCommand": ["不支持的窗口命令。", "未対応のウィンドウ操作です。", "Unsupported window command.", "呢個視窗操作未受支援。", "지원되지 않는 창 명령입니다."],
+  "recognitionEngine": ["识别引擎", "認識エンジン", "Recognition engine", "識別引擎", "인식 엔진"],
+  "engineSensevoice": ["SenseVoice Small（本机）", "SenseVoice Small（この端末）", "SenseVoice Small (on-device)", "SenseVoice Small（本機）", "SenseVoice Small(이 기기)"],
+  "engineTencent": ["腾讯云语音识别（云端）", "Tencent Cloud 音声認識（クラウド）", "Tencent Cloud Speech (cloud)", "騰訊雲語音辨識（雲端）", "Tencent Cloud 음성 인식(클라우드)"],
+  "engineLocalHint": ["本机离线识别，免费、无需网络。", "この端末でオフライン認識。無料でネットワーク不要。", "On-device offline recognition. Free and no network needed.", "本機離線辨識，免費、無需網路。", "이 기기에서 오프라인 인식. 무료이며 네트워크가 필요 없습니다."],
+  "engineTencentHint": ["云端识别，每月 5000 次免费额度，超量后由腾讯云计费。", "クラウド認識。毎月 5,000 回まで無料、超過分は Tencent Cloud の課金となります。", "Cloud recognition with 5,000 free requests per month; extra usage is billed by Tencent Cloud.", "雲端辨識，每月 5000 次免費額度，超量後由騰訊雲計費。", "클라우드 인식. 월 5,000회 무료이며 초과분은 Tencent Cloud에서 과금됩니다."],
+  "tencentCredentials": ["腾讯云密钥", "Tencent Cloud キー", "Tencent Cloud keys", "騰訊雲金鑰", "Tencent Cloud 키"],
+  "tencentCredentialsHint": ["在腾讯云控制台「访问管理 → API 密钥」创建。密钥保存在本机设置中。", "Tencent Cloud コンソールの「アクセス管理 → API キー」で作成します。キーはこの端末の設定に保存されます。", "Create them in Tencent Cloud Console → Access Management → API Keys. Keys are stored in the local settings.", "喺騰訊雲控制台「存取管理 → API 金鑰」建立。金鑰會儲存喺本機設定。", "Tencent Cloud 콘솔의 '액세스 관리 → API 키'에서 생성하세요. 키는 이 기기 설정에 저장됩니다."],
+  "tencentSave": ["保存", "保存", "Save", "儲存", "저장"],
+  "tencentConfigured": ["已配置", "設定済み", "Configured", "已設定", "설정됨"],
+  "tencentNotConfigured": ["未配置", "未設定", "Not configured", "未設定", "설정 안 됨"],
+  "recognitionSwitching": ["正在切换识别引擎…", "認識エンジンを切り替えています…", "Switching recognition engine…", "正在切換識別引擎…", "인식 엔진 전환 중…"],
+  "recognitionUnavailable": ["当前模式不能切换识别引擎。", "このモードでは認識エンジンを切り替えられません。", "The recognition engine cannot be changed in this mode.", "目前模式無法切換識別引擎。", "이 모드에서는 인식 엔진을 전환할 수 없습니다."],
+  "invalidRecognition": ["无效的识别引擎。", "認識エンジンが無効です。", "Invalid recognition engine.", "識別引擎無效。", "올바르지 않은 인식 엔진입니다."],
+  "saveRecognitionFailed": ["无法保存识别设置。", "認識設定を保存できません。", "Could not save the recognition settings.", "儲存唔到識別設定。", "인식 설정을 저장할 수 없습니다."],
+  "tencentUnavailable": ["当前安装包未包含腾讯云识别组件。", "このパッケージには Tencent Cloud 認識コンポーネントが含まれていません。", "This package does not include the Tencent Cloud recognition component.", "目前安裝包未包含騰訊雲識別元件。", "이 패키지에는 Tencent Cloud 인식 구성 요소가 없습니다."],
+  "tencentCredentialsMissing": ["请先填写腾讯云 SecretId 和 SecretKey。", "先に Tencent Cloud の SecretId と SecretKey を入力してください。", "Enter the Tencent Cloud SecretId and SecretKey first.", "請先填寫騰訊雲 SecretId 和 SecretKey。", "Tencent Cloud SecretId와 SecretKey를 먼저 입력하세요."],
+  "tencentCredentialsInvalid": ["腾讯云密钥格式无效。", "Tencent Cloud のキー形式が無効です。", "Invalid Tencent Cloud key format.", "騰訊雲金鑰格式無效。", "Tencent Cloud 키 형식이 잘못되었습니다."]
 }
