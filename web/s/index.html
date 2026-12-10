@@ -269,6 +269,19 @@
           <div class="component-controls">
             <div class="sliders">
               <label class="setting-row setting-pair">
+                <span data-i18n="captionDisplay">字幕显示</span>
+                <select id="caption-display">
+                  <option value="both" data-i18n="captionBoth">同时显示</option>
+                  <option value="source" data-i18n="captionSource">仅原文</option>
+                  <option value="target" data-i18n="captionTarget">仅译文</option>
+                </select>
+              </label>
+              <label class="setting-row setting-switch">
+                <span data-i18n="captionPreview">显示字幕预览</span>
+                <input id="caption-preview" type="checkbox">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <label class="setting-row setting-pair">
                 <span data-i18n="fontOverride">覆盖字体</span>
                 <select id="font-override" disabled>
                   <option value="" data-i18n="skinFont">跟随皮肤</option>

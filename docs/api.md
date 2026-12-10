@@ -19,6 +19,8 @@
 
 字号、描边、模糊和投影距离使用像素。停留使用秒，投影浓度使用百分比。发送 `{"type":"get_style"}` 可以读取当前样式。
 
+`translationMode` 控制字幕输出，可设为 `both`（默认，同时显示）、`source`（仅原文）或 `target`（仅译文）。`target` 模式等待实际译文，不以原文占位。`showPreview` 控制设置打开时字幕浮窗是否显示示例，默认为 `true`。两项均通过 `style` 消息同步，`caption` 消息继续传递原文及译文。
+
 以 `--live-language` 启动时，可以发送语言设置。支持 `auto`、`zh`、`ja`、`yue`、`en`、`ko`。返回同一语言表示已经应用。需要翻译的字幕会先发送 `final: false` 和 `translation.pending: true`，客户端可在译文位置显示原文。译文到达后，字幕的 `translation` 包含 `text` 和目标语种 `lang`。翻译未返回文本时，字幕会携带 `translation.unavailable: true`，可以继续展示原文。
 
 ```json
