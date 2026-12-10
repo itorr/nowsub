@@ -7,7 +7,7 @@
     "ja": "聖夜の鈴",
     "zh-Hant": "雪夜鈴語"
   },
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "NowSub"
   },
@@ -18,12 +18,12 @@
   "backgroundSlices": [0.175, 0.41, 0.175, 0.41],
   "style": {
     "font": "Microsoft YaHei",
-    "outline": 2,
-    "shadow": 24,
-    "blur": 4,
-    "distance": 2,
-    "textColor": "#fff5ed",
-    "outlineColor": "#16182d",
-    "hue": 174
+    "outline": 1,
+    "shadow": 0,
+    "blur": 0,
+    "distance": 0,
+    "textColor": "#503760",
+    "outlineColor": "#fff8fd",
+    "hue": 191
   }
 }
