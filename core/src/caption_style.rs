@@ -150,13 +150,11 @@ impl CaptionStyle {
                 self.background_image = Some(url.into());
             }
         }
-        if let Some(value) = patch.get("translationMode") {
-            if let Some(mode) = value
-                .as_str()
-                .filter(|mode| matches!(*mode, "both" | "source" | "target"))
-            {
-                self.translation_mode = mode.into();
-            }
+        if let Some(mode) = patch["translationMode"]
+            .as_str()
+            .filter(|mode| matches!(*mode, "both" | "source" | "target"))
+        {
+            self.translation_mode = mode.into();
         }
         if let Some(value) = patch["showPreview"].as_bool() {
             self.show_preview = value;

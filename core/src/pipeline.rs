@@ -260,7 +260,6 @@ pub fn run(
     let mut inputs_changed = false;
     let mut input_sample_rate = 0;
     let mut resampler: Option<LinearResampler> = None;
-    let mut auto_gain = AutoGain::new();
 
     log::info("recognition", "pipeline_ready");
 
@@ -361,13 +360,12 @@ pub fn run(
                     replayed_utterance = false;
                     vad.reset();
                 }
-                let mut samples = if let Some(ref r) = resampler {
-                    r.resample(&chunk.samples, false)
+                if let Some(ref r) = resampler {
+                    let resampled = r.resample(&chunk.samples, false);
+                    buffer.extend_from_slice(&resampled);
                 } else {
-                    chunk.samples
-                };
-                auto_gain.apply(&mut samples);
-                buffer.extend_from_slice(&samples);
+                    buffer.extend_from_slice(&chunk.samples);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -527,68 +525,9 @@ pub fn run(
     Ok(())
 }
 
-/// 低音量自动增益：只提升明显偏小的输入，正常音量保持不变。
-/// 攻击快、释放慢，避免远距离说话开头被 VAD 漏掉。
-struct AutoGain {
-    gain: f32,
-}
-
-impl AutoGain {
-    fn new() -> Self {
-        Self { gain: 1.0 }
-    }
-
-    fn apply(&mut self, samples: &mut [f32]) {
-        if samples.is_empty() {
-            return;
-        }
-        let sumsq: f64 = samples
-            .iter()
-            .map(|sample| f64::from(*sample) * f64::from(*sample))
-            .sum();
-        let rms = (sumsq / samples.len() as f64).sqrt() as f32;
-        let desired = if rms >= 0.03 || rms <= 0.002 {
-            1.0
-        } else {
-            (0.06 / rms).clamp(1.0, 6.0)
-        };
-        let rate = if desired > self.gain { 0.25 } else { 0.05 };
-        self.gain += (desired - self.gain) * rate;
-        if (self.gain - 1.0).abs() > 0.01 {
-            for sample in samples {
-                *sample = (*sample * self.gain).clamp(-1.0, 1.0);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{early_boundary, effective_char_count, AutoGain, Segmentation};
-
-    #[test]
-    fn auto_gain_lifts_quiet_input_and_leaves_other_levels() {
-        let mut gain = AutoGain::new();
-        let mut lifted = 0.0;
-        for _ in 0..20 {
-            let mut chunk = vec![0.005f32; 960];
-            gain.apply(&mut chunk);
-            lifted = chunk[0];
-        }
-        assert!(lifted > 0.02, "quiet input should be lifted: {lifted}");
-
-        let mut normal_gain = AutoGain::new();
-        let mut normal = vec![0.1f32; 960];
-        normal_gain.apply(&mut normal);
-        assert!((normal[0] - 0.1).abs() < 1e-6);
-
-        let mut silence_gain = AutoGain::new();
-        let mut silence = vec![0.0005f32; 960];
-        for _ in 0..40 {
-            silence_gain.apply(&mut silence);
-        }
-        assert!((silence[0] - 0.0005).abs() < 1e-6);
-    }
+    use super::{early_boundary, effective_char_count, Segmentation};
 
     #[test]
     fn effective_chars_ignore_spaces_and_punctuation() {

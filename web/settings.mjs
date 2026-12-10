@@ -187,10 +187,10 @@ export function mountSettings(host) {
     fontMenu.disabled = false;
   });
   captionDisplay.addEventListener('change', () => {
-    void call('setStyle', { translationMode: captionDisplay.value });
+    changeStyle('translationMode', captionDisplay.value);
   });
   captionPreview.addEventListener('change', () => {
-    void call('setStyle', { showPreview: captionPreview.checked });
+    changeStyle('showPreview', captionPreview.checked);
   });
   const setSkinAccent = hue => document.body.style.setProperty('--skin-hue', String(hue * 360 / 256));
   const navigation = document.querySelector('.settings-nav');
@@ -340,9 +340,8 @@ export function mountSettings(host) {
       const number = control.parentElement.querySelector('[data-range-value]');
       if (number && document.activeElement !== number) number.value = control.value;
     }
-    const mode = style.translationMode ?? 'both';
-    if (captionDisplay.value !== mode) captionDisplay.value = mode;
-    captionPreview.checked = style.showPreview !== false;
+    if (!Object.hasOwn(patch, 'translationMode')) captionDisplay.value = style.translationMode;
+    if (!Object.hasOwn(patch, 'showPreview')) captionPreview.checked = style.showPreview;
     for (const input of colorFields) {
       const key = input.dataset.styleColor;
       if (!Object.hasOwn(patch, key) && input.value !== style[key]) input.value = style[key];

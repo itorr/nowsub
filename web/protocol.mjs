@@ -109,20 +109,16 @@ function captionText(text) {
 
 export function captionLines(data, mode = 'both') {
   const original = captionText(data?.text);
-  const translated = captionText(data?.translation?.text);
-  const placeholder = data?.translation?.pending === true || data?.translation?.unavailable === true;
   if (mode === 'source') return [original];
-  if (mode === 'target') {
-    if (!translated) return [];
-    const additional = data.translation.additional;
-    const other = Array.isArray(additional) ? captionText(additional[0]?.text) : '';
-    return other ? [translated, other] : [translated];
-  }
+  const translated = captionText(data?.translation?.text);
   if (translated) {
     const additional = data.translation.additional;
     const other = Array.isArray(additional) ? captionText(additional[0]?.text) : '';
-    return other ? [original, translated, other] : [original, translated];
+    const translations = other ? [translated, other] : [translated];
+    return mode === 'target' ? translations : [original, ...translations];
   }
+  if (mode === 'target') return [];
+  const placeholder = data?.translation?.pending === true || data?.translation?.unavailable === true;
   const count = placeholder && data.translation.count === 2 ? 2 : 1;
   return [original, ...Array(count).fill(placeholder ? original : '')];
 }
