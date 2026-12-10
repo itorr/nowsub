@@ -31,7 +31,7 @@ if (settings) {
     redrawControls();
   } : undefined, Boolean(floating));
   let style = { ...defaultStyle };
-  let lines = [];
+  let captionData;
   let skinPage;
   let fontOverride = null;
   let captionLanguage;
@@ -64,14 +64,16 @@ if (settings) {
     clearTimeout(expiry);
     const hold = style.hold * 1000;
     const remaining = (awaitingFinalTranslation ? Math.max(hold, translationGraceMs) : hold) - (Date.now() - arrived);
-    if (!persistent && remaining <= 0) lines = [];
-    const hasLines = lines.some(Boolean);
-    const preview = editing && (!hasLines || persistent);
+    if (!persistent && remaining <= 0) captionData = undefined;
+    const lines = captionData ? captionLines(captionData, style.translationMode) : [];
+    const original = captionData?.text;
+    const hasCaption = lines.some(Boolean) || (typeof original === 'string' && original.trim() !== '');
+    const preview = editing && style.showPreview && (!hasCaption || persistent);
     const hasDirection = previewTranslation?.enabled
       && (previewTranslation.direction || previewTranslation.directions?.length);
     const sampleLanguage = previewLanguage === 'auto' && !hasDirection ? previewLocale : previewLanguage;
-    const visibleLines = loading ? [] : preview ? captionPreview(sampleLanguage, previewTranslation) : lines;
-    const placeholder = !preview && translationPlaceholder;
+    const visibleLines = loading ? [] : preview ? captionPreview(sampleLanguage, previewTranslation, style.translationMode) : lines;
+    const placeholder = !preview && hasCaption && style.translationMode === 'both' && translationPlaceholder;
     const webDraws = webSkin?.(skinPage, {
       lines: visibleLines.filter(Boolean),
       placeholder,
@@ -82,7 +84,7 @@ if (settings) {
       layout: { size: style.size, letterSpacing: style.letterSpacing, lineHeight: style.lineHeight, fontOverride },
     });
     draw(webDraws ? [] : visibleLines, style, placeholder);
-    if (hasLines && !persistent) expiry = setTimeout(redraw, Math.max(1, remaining));
+    if (hasCaption && !persistent) expiry = setTimeout(redraw, Math.max(1, remaining));
   }
 
   function receive(message, replaceStyle = false) {
@@ -123,7 +125,7 @@ if (settings) {
       redrawControls();
       redraw();
     } else if (message?.type === 'caption') {
-      lines = captionLines(data);
+      captionData = data;
       captionLanguage = typeof data?.lang === 'string' ? data.lang : null;
       captionFinal = data?.final !== false && message.transient !== true;
       captionSequence++;
