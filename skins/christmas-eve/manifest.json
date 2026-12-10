@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "id": "nowsub.christmas-eve",
+  "name": "雪夜铃语",
+  "names": {
+    "en": "Snowlight Bells",
+    "ja": "聖夜の鈴",
+    "zh-Hant": "雪夜鈴語"
+  },
+  "version": "0.1.0",
+  "author": {
+    "name": "NowSub"
+  },
+  "link": "https://github.com/itorr/nowsub",
+  "preview": "cover.webp",
+  "background": "dialogue.webp",
+  "backgroundFill": true,
+  "backgroundSlices": [0.175, 0.41, 0.175, 0.41],
+  "style": {
+    "font": "Microsoft YaHei",
+    "outline": 2,
+    "shadow": 24,
+    "blur": 4,
+    "distance": 2,
+    "textColor": "#fff5ed",
+    "outlineColor": "#16182d",
+    "hue": 174
+  }
+}
