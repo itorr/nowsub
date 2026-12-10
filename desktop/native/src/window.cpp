@@ -822,7 +822,7 @@ void Host::start(View& view) {
     view.pending = true;
     const unsigned serial = ++view.generation;
     HRESULT hr;
-    if (view.mode != SettingsView) {
+    if (!view.mode) {
         ComPtr<ICoreWebView2Environment3> version;
         hr = environment.As(&version);
         if (SUCCEEDED(hr)) hr = version->CreateCoreWebView2CompositionController(view.hwnd,
@@ -1046,7 +1046,8 @@ void Host::set_spout(bool enabled) {
     spout.wanted = enabled;
     spout_failed = false;
     if (!enabled) return;
-    spout.hwnd = dispatch;
+    // WebView2 keeps a controller hosted on HWND_MESSAGE off the desktop.
+    spout.hwnd = HWND_MESSAGE;
     if (environment) {
         SetTimer(dispatch, SpoutStartup, 12000, nullptr);
         start(spout);
