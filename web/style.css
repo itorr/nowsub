@@ -356,6 +356,7 @@ legend { padding: 0; color: var(--muted); font-size: 12px; }
 .settings-popover button { width: 100%; min-width: 0; min-height: 31px; background: transparent; text-align: start; overflow: hidden; text-overflow: ellipsis; }
 .settings-popover button:hover, .settings-popover button:focus-visible { background: var(--raised); }
 
+#input-row { row-gap: var(--setting-row-gap); }
 #input-device, .input-device-locked {
   display: flex;
   align-items: center;
@@ -381,6 +382,13 @@ legend { padding: 0; color: var(--muted); font-size: 12px; }
   .input-device-motion i:nth-child(3) { transform: scaleY(.9); }
 }
 #input-device::after { content: '▾'; color: var(--muted); }
+.input-test { grid-column: 2; display: grid; grid-template-columns: 7em minmax(0, 1fr) 6em; align-items: center; gap: 10px; font-size: 13px; }
+.input-test button { min-height: 30px; padding-inline: 6px; }
+.input-test button[data-i18n="stopInputTest"] { color: var(--focus); background: var(--selected); }
+#input-level { width: 100%; min-width: 0; height: 14px; appearance: none; }
+#input-level::-webkit-meter-bar { background: var(--raised); border: none; border-radius: 4px; }
+#input-level::-webkit-meter-optimum-value { background: var(--mint); border-radius: 4px; }
+#input-db { color: var(--muted); text-align: end; font-variant-numeric: tabular-nums; }
 .input-device-text { display: grid; min-width: 0; line-height: 1.2; }
 .input-device-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .input-device-text small { font-size: 12px; color: var(--muted); }

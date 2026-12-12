@@ -728,6 +728,7 @@ impl App {
                     self.publish(message);
                 }
                 Some("inputSelection") => self.handle_welcome_input(&message),
+                Some("inputLevel") => post(1, json!({"kind":"event","data":message}), true),
                 Some("style") => self.publish(message),
                 _ => {}
             },
@@ -828,6 +829,10 @@ impl App {
                 if !self.host_input {
                     self.command(json!({"type":"get_inputs"}));
                 }
+            }
+            "setInputMeter" if mode == 1 && !self.host_input && !self.demo => {
+                let enabled = argument.as_bool().context(self.text("invalidInput"))?;
+                self.command(json!({"type":"set_input_meter","enabled":enabled}));
             }
             "chooseWelcomeInput" if mode == 1 && self.first_run => {
                 let input = match argument.as_str() {
@@ -1659,6 +1664,10 @@ unsafe extern "C" fn ns_editing(app: *mut c_void, settings: bool, hover: bool) {
     let previous = app.snapshot.get("editing").and_then(|value| value["data"]["settings"].as_bool());
     if previous.unwrap_or(false) != settings {
         log::info("desktop", format_args!("settings_visible={settings}"));
+        // 关闭设置时 WebView 已释放，无法再由页面取消订阅。
+        if !settings && !app.host_input && !app.demo {
+            app.command(json!({"type":"set_input_meter","enabled":false}));
+        }
     }
     if settings && app.installed && !app.update_scheduled {
         app.update_scheduled = true;

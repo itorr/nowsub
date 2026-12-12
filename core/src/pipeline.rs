@@ -340,7 +340,9 @@ pub fn run(
         };
         match stream.recv_timeout(input_wait) {
             Ok(chunk) => {
-                if chunk.discontinuity || chunk.sample_rate != input_sample_rate {
+                let resync = chunk.discontinuity || chunk.sample_rate != input_sample_rate;
+                ws.observe_input(&chunk.samples, resync);
+                if resync {
                     if input_sample_rate == 0 || last_resync.is_none_or(|last| last.elapsed() >= Duration::from_secs(15)) {
                         log::info("input", format_args!("stream_format previous_hz={input_sample_rate} sample_rate_hz={}", chunk.sample_rate));
                         last_resync = Some(Instant::now());

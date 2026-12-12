@@ -279,6 +279,7 @@ export function mountSettings(host) {
   navigation.addEventListener('click', event => {
     const selected = event.target.closest('[data-page]');
     if (!selected || selected.hasAttribute('aria-current')) return;
+    inputDevices.stopTest();
     updateTitle(selected);
     panel.scrollTop = 0;
     for (const option of navigation.querySelectorAll('[data-page]')) {
@@ -633,6 +634,9 @@ export function mountSettings(host) {
         inputDevices.update(item);
         welcomeInputs = item;
         renderWelcome();
+        break;
+      case 'inputLevel':
+        inputDevices.updateLevel(item.peak);
         break;
       case 'welcome': {
         const wasActive = welcomeState.active;

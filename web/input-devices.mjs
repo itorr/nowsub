@@ -25,11 +25,33 @@ export function mountInputDevices(row, t, call) {
   const options = menu.querySelector('.input-device-options');
   const lockedInput = row.querySelector('.input-device-locked');
   const lockedDetail = lockedInput.querySelector('small');
+  const test = row.querySelector('#test-input');
+  const level = row.querySelector('#input-level');
+  const db = row.querySelector('#input-db');
   const isOpen = () => menu.matches(':popover-open');
   let devices = [];
   let active;
+  let testing = false;
   let locked = false;
   let placeholder = 'readingDevices';
+
+  function showLevel(peak) {
+    const decibels = Number.isFinite(peak) && peak > 0 ? 20 * Math.log10(Math.min(peak, 1)) : -Infinity;
+    level.value = Math.max(level.min, decibels);
+    db.textContent = testing ? `${Number.isFinite(decibels) ? Math.round(decibels) : '−∞'} dBFS` : '—';
+    level.setAttribute('aria-valuetext', db.textContent);
+  }
+
+  function setTesting(enabled) {
+    if (testing === enabled) return;
+    testing = enabled;
+    test.dataset.i18n = testing ? 'stopInputTest' : 'testInput';
+    test.textContent = t(test.dataset.i18n, testing ? '停止测试' : '测试输入');
+    showLevel(0);
+    void call('setInputMeter', enabled);
+  }
+
+  test.addEventListener('click', () => setTesting(!testing));
 
   function labels(entry) {
     if (entry?.name == null) return [t('systemDefault', '系统默认'), ''];
@@ -142,7 +164,10 @@ export function mountInputDevices(row, t, call) {
     const selected = event.target.value;
     close();
     trigger.focus();
-    if (selected !== active?.id) void call('setInput', selected);
+    if (selected !== active?.id) {
+      setTesting(false);
+      void call('setInput', selected);
+    }
   }
 
   options.addEventListener('click', select);
@@ -153,13 +178,18 @@ export function mountInputDevices(row, t, call) {
   });
 
   return {
+    stopTest() { setTesting(false); },
+    updateLevel(peak) { if (testing) showLevel(peak); },
     update(item) {
       const next = Array.isArray(item.devices) ? item.devices.filter(entry => typeof entry?.id === 'string') : [];
       if (item.error && !next.length && devices.length) return;
       locked = item.locked === true;
       devices = item.selectable === false && !locked ? [] : next;
+      const previous = active?.id;
       active = devices.find(entry => entry.id === item.active)
         ?? devices.find(entry => entry.name != null && !entry.id.startsWith('loopback:') && entry.name === item.active);
+      test.disabled = !active || item.inputMeter !== true || (locked && !item.effectReady);
+      if (test.disabled || previous !== active?.id) setTesting(false);
       trigger.disabled = locked || !devices.length;
       placeholder = item.offline ? 'inputOffline'
         : item.error ? 'deviceError'

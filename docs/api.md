@@ -35,6 +35,8 @@
 {"type":"set_input","id":"default"}
 ```
 
+`inputs` 中的 `inputMeter: true` 表示支持电平测试。本机客户端可发送 `{"type":"set_input_meter","enabled":true}` 订阅当前输入的单声道峰值。仅订阅连接收到 `{"type":"inputLevel","peak":0.5}`，`peak` 为最近约 60 毫秒内的最大绝对振幅，范围为 0 到 1。发送 `enabled: false` 或断开连接即可停止。
+
 可以查询或切换实时翻译。启用时按识别语种选择方向。翻译模块需由客户端或部署程序先准备。
 
 ```json

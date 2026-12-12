@@ -94,9 +94,24 @@ struct DropWarn {
 pub struct WsHandle {
     tx: SyncSender<Outbound>,
     warn: Arc<Mutex<DropWarn>>,
+    input_peak: Arc<Mutex<Option<f32>>>,
 }
 
 impl WsHandle {
+    pub fn observe_input(&self, samples: &[f32], reset: bool) {
+        // 没有客户端测试时跳过采样；电平显示不能阻塞识别。
+        let Ok(mut meter) = self.input_peak.try_lock() else {
+            return;
+        };
+        if let Some(peak) = meter.as_mut() {
+            let previous = if reset { 0.0 } else { *peak };
+            *peak = samples
+                .iter()
+                .fold(previous, |max, sample| max.max(sample.abs()))
+                .min(1.0);
+        }
+    }
+
     /// 非阻塞发送：队列满时丢弃。final 丢弃累计计数，最多每 WARN_EVERY 汇总打一行。
     pub fn send(&self, caption: Broadcast, language: Option<LanguageState>) {
         let is_final = caption.final_;
@@ -172,6 +187,7 @@ fn to_json(channel: &str, b: &Broadcast) -> String {
 fn make_handle(tx: SyncSender<Outbound>) -> WsHandle {
     WsHandle {
         tx,
+        input_peak: Arc::default(),
         warn: Arc::new(Mutex::new(DropWarn {
             last: Instant::now(),
             count: 0,
@@ -208,6 +224,8 @@ pub fn serve(
     nowsub_state::log::info("api", format_args!("listening port={}", address.port()));
     eprintln!("NowSub API: ws://{address}/v1/captions");
     let (tx, rx) = sync_channel(QUEUE_CAP);
+    let handle = make_handle(tx);
+    let input_peak = handle.input_peak.clone();
     thread::Builder::new()
         .name("ws-standalone".into())
         .spawn(move || {
@@ -218,10 +236,11 @@ pub fn serve(
                 &stop,
                 language.as_deref(),
                 commands.as_ref(),
+                &input_peak,
                 StyleState::load(),
             )
         })?;
-    Ok((make_handle(tx), address.port()))
+    Ok((handle, address.port()))
 }
 
 struct CaptionEndpoint {
@@ -278,6 +297,7 @@ type CommandReplies = VecDeque<Receiver<serde_json::Value>>;
 struct Client {
     socket: ServerSocket,
     writable: bool,
+    input_meter: bool,
     input_revision: Option<u64>,
     pending: CommandReplies,
 }
@@ -315,6 +335,7 @@ impl Client {
         Some(Self {
             socket,
             writable,
+            input_meter: false,
             input_revision: None,
             pending: CommandReplies::default(),
         })
@@ -336,6 +357,7 @@ fn service_client(
         socket,
         pending,
         writable,
+        input_meter,
         input_revision,
     } = client;
     while let Some(reply) = pending.front() {
@@ -387,6 +409,10 @@ fn service_client(
                     } else if !keep_socket(socket.write(Message::Text(styles.snapshot()))) {
                         return false;
                     }
+                    continue;
+                }
+                if message["type"] == "set_input_meter" {
+                    *input_meter = message["enabled"] == true;
                     continue;
                 }
                 if language.is_some() || commands.is_some() {
@@ -515,6 +541,7 @@ fn run_standalone_server(
     stop: &AtomicBool,
     language: Option<&LanguageSelection>,
     commands: Option<&SyncSender<Command>>,
+    input_peak: &Mutex<Option<f32>>,
     mut styles: StyleState,
 ) {
     let port = listener
@@ -533,6 +560,7 @@ fn run_standalone_server(
 
     let mut client_count = 0;
     let mut clients_reported = Instant::now();
+    let mut last_level = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         for _ in 0..16 {
             match listener.accept() {
@@ -595,6 +623,19 @@ fn run_standalone_server(
         });
         if style_changed {
             broadcast(&mut clients, &styles.snapshot());
+        }
+        if last_level.elapsed() >= Duration::from_millis(60) {
+            last_level = Instant::now();
+            let enabled = clients.iter().any(|client| client.input_meter);
+            let peak = std::mem::replace(&mut *input_peak.lock().unwrap(), enabled.then_some(0.0));
+            if enabled {
+                let message =
+                    json!({"type":"inputLevel","peak":peak.unwrap_or_default()}).to_string();
+                clients.retain_mut(|client| {
+                    !client.input_meter
+                        || keep_socket(client.socket.send(Message::Text(message.clone())))
+                });
+            }
         }
         if clients.len() != client_count && clients_reported.elapsed() >= Duration::from_secs(1) {
             client_count = clients.len();
@@ -739,6 +780,57 @@ mod tests {
     }
 
     #[test]
+    fn input_meter_accumulates_absolute_peaks_only_while_enabled() {
+        let handle = make_handle(sync_channel(1).0);
+        handle.observe_input(&[1.0], false);
+        assert_eq!(*handle.input_peak.lock().unwrap(), None);
+        *handle.input_peak.lock().unwrap() = Some(0.0);
+        handle.observe_input(&[-0.75, 0.25], true);
+        handle.observe_input(&[0.1], false);
+        assert_eq!(*handle.input_peak.lock().unwrap(), Some(0.75));
+        handle.observe_input(&[1.5], false);
+        assert_eq!(*handle.input_peak.lock().unwrap(), Some(1.0));
+        handle.observe_input(&[0.0], true);
+        assert_eq!(*handle.input_peak.lock().unwrap(), Some(0.0));
+    }
+
+    #[test]
+    fn input_meter_only_reaches_subscribed_native_clients() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, port) = serve("speech".into(), stop.clone(), None, None, 0).unwrap();
+        let addr = ([127, 0, 0, 1], port).into();
+        let mut client = connect(addr);
+        let mut observer = connect(addr);
+        let mut browser =
+            connect_request(addr, Some("https://nowsub.magiconch.com"), None).unwrap();
+        assert_eq!(receive(&mut browser)["type"], "style");
+        let subscribe = |socket: &mut ServerSocket, enabled: bool| {
+            let command = json!({"type":"set_input_meter","enabled":enabled});
+            socket.send(Message::Text(command.to_string())).unwrap();
+        };
+        subscribe(&mut browser, true);
+        subscribe(&mut client, true);
+        assert_eq!(
+            receive(&mut client),
+            json!({"type":"inputLevel","peak":0.0})
+        );
+        handle.send(caption("测试"), None);
+        assert_eq!(receive(&mut browser)["type"], "caption");
+        assert_eq!(receive(&mut observer)["type"], "caption");
+
+        subscribe(&mut client, false);
+        client
+            .send(Message::Text(r#"{"type":"get_style"}"#.into()))
+            .unwrap();
+        assert!((0..32).any(|_| receive(&mut client)["type"] == "style"));
+        subscribe(&mut observer, true);
+        assert_eq!(receive(&mut observer)["type"], "inputLevel");
+        handle.send(caption("已停止"), None);
+        assert_eq!(receive(&mut client)["type"], "caption");
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
     fn standalone_broadcasts_recognition_json() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -754,6 +846,7 @@ mod tests {
                 &server_stop,
                 None,
                 None,
+                &Mutex::default(),
                 StyleState::default(),
             )
         });
@@ -793,6 +886,7 @@ mod tests {
                 &server_stop,
                 Some(&server_language),
                 Some(&input_tx),
+                &Mutex::default(),
                 StyleState::default(),
             )
         });
@@ -853,6 +947,7 @@ mod tests {
                 &server_stop,
                 None,
                 Some(&command_tx),
+                &Mutex::default(),
                 StyleState::default(),
             )
         });
@@ -917,6 +1012,7 @@ mod tests {
                 &server_stop,
                 None,
                 None,
+                &Mutex::default(),
                 StyleState::default(),
             )
         });

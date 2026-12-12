@@ -15,6 +15,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - name: Test web controls and captions
+        run: node --test "tests/*.test.mjs"
       - run: cargo fmt --all -- --check
       - shell: pwsh
         run: ./scripts/build.ps1 -Fx -Volcengine -Test

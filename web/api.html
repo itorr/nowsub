@@ -35,8 +35,10 @@
       <pre><code>{"type":"set_language","lang":"ja"}
 {"type":"get_inputs"}
 {"type":"set_input","id":"default"}
+{"type":"set_input_meter","enabled":true}
 {"type":"set_translation","enabled":true}
 {"type":"set_style","data":{"size":64,"textColor":"#ffffff"}}</code></pre>
+      <p>订阅输入电平后，当前连接会收到 <code>{"type":"inputLevel","peak":0.5}</code>。峰值范围为 0 到 1。将 <code>enabled</code> 设为 <code>false</code> 即可停止。</p>
     </section>
 
     <section aria-labelledby="obs-title">

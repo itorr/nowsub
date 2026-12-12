@@ -103,6 +103,11 @@
             <div id="input-device-menu" class="settings-popover input-device-menu" popover>
               <div class="input-device-options" role="radiogroup" aria-labelledby="input-device-label"></div>
             </div>
+            <div class="input-test">
+              <button type="button" id="test-input" aria-controls="input-level" data-i18n="testInput" disabled>测试输入</button>
+              <meter id="input-level" min="-60" max="0" value="-60" data-i18n-label="inputLevel" aria-label="输入电平"></meter>
+              <span id="input-db" aria-hidden="true">—</span>
+            </div>
           </div>
           <div class="setting-row setting-pair" id="languages" role="group" aria-labelledby="language-label">
             <span id="language-label" data-i18n="preferredLanguage">优先语言</span>

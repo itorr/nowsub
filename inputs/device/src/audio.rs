@@ -179,3 +179,17 @@ fn send_mono<T: Copy>(
         discontinuity: false,
     });
 }
+
+#[test]
+fn preserves_mono_and_averages_stereo_frames() {
+    let (tx, rx) = channel();
+    let samples = [-0.75_f32, 0.25, 0.5, 0.0];
+    send_mono(&tx, &samples, 1, 48_000, |s| s);
+    let mono = rx.try_recv().unwrap();
+    assert_eq!(mono.samples, samples);
+    assert_eq!(mono.sample_rate, 48_000);
+    assert!(!mono.discontinuity);
+
+    send_mono(&tx, &samples, 2, 48_000, |s| s);
+    assert_eq!(rx.try_recv().unwrap().samples, [-0.25, 0.25]);
+}

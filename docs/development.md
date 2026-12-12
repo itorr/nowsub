@@ -17,7 +17,7 @@
 pwsh -File scripts/build.ps1
 ```
 
-脚本以低优先级串行构建，默认把运行文件放到 `dist/runtime/`。
+脚本以低优先级串行构建，默认把运行文件放到 `dist/runtime/`。桌面程序内置输入电平测试，无需额外构建参数。使用 `-Test` 时会运行输入采样和电平订阅等 Rust 测试。Windows CI 还会用 Node.js 检查设备切换、停止测试和电平显示。
 
 桌面和识别服务共用 `NowSub.exe`，输入、识别和翻译模块放在 `modules/`。
 运行 `dist/runtime/NowSub.exe --demo` 可预览字幕样式。
