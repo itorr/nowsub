@@ -1,6 +1,6 @@
 [package]
 name = "nowsub-desktop"
-version = "0.2.29"
+version = "0.2.31"
 edition = "2021"
 license = "Apache-2.0"
 

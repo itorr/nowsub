@@ -107,7 +107,7 @@ try {
     New-Item -ItemType Directory -Path $bundledSkins | Out-Null
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $report = Join-Path $work 'skin-check.json'
-    foreach ($id in 'first-snow', 'moon-letter', 'sakura-story', 'strawberry-milk', 'mint-soda', 'starrail-protocol', 'terminal', 'bubble') {
+    foreach ($id in 'first-snow', 'moon-letter', 'sakura-story', 'strawberry-milk', 'mint-soda', 'starrail-protocol', 'terminal', 'bubble', 'christmas-eve') {
         $source = Join-Path $root "skins/$id"
         $manifestPath = Join-Path $source 'manifest.json'
         $skin = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json

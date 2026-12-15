@@ -81,19 +81,26 @@ pub fn translation(direction: &str, runtime: &Path, state: &Path) -> Vec<Asset> 
         }
     };
     let sp = |path, hash| {
-        let (zhja, jazh) = if hash == JA_SP {
-            ("target", "source")
+        let (language, zhja, jazh) = if hash == JA_SP {
+            ("ja", "target", "source")
         } else {
-            ("source", "target")
+            ("zh", "source", "target")
         };
-        let base = "shun89/opus-mt-zh-ja/resolve/4d6641c993017ec68c740c138b57d8c93b26124f";
-        let mut sources = hf(&format!("{base}/{zhja}.spm"), &hub_hosts);
-        for repo in ["shun89", "suirenka"] {
-            sources.extend(hf(
-                &format!("{repo}/opus-mt-ja-zh/resolve/main/{jazh}.spm"),
-                &hub_hosts[..2],
-            ));
-        }
+        let mut sources = vec![format!(
+            "https://nowsub-models.magiconch.com/marian-int8/v1/vocab/{language}.spm"
+        )];
+        sources.extend(hf(
+            &format!("shun89/opus-mt-zh-ja/resolve/4d6641c993017ec68c740c138b57d8c93b26124f/{zhja}.spm"),
+            &hub_hosts,
+        ));
+        sources.extend(hf(
+            &format!("shun89/opus-mt-ja-zh/resolve/0728b51b9be02330f7bce262a4d47f611fd3a2a4/{jazh}.spm"),
+            &hub_hosts,
+        ));
+        sources.extend(hf(
+            &format!("suirenka/opus-mt-ja-zh/resolve/main/{jazh}.spm"),
+            &hub_hosts[..2],
+        ));
         Asset {
             path,
             size: 1312134,
@@ -101,13 +108,33 @@ pub fn translation(direction: &str, runtime: &Path, state: &Path) -> Vec<Asset> 
             sources,
         }
     };
-    let bergamot = |name, size, hash, location| Asset {
-        path: name,
-        size,
-        hash,
-        sources: vec![format!(
-            "https://firefox-settings-attachments.cdn.mozilla.net/{location}"
-        )],
+    let bergamot = |name, size, hash, location| {
+        let mut sources = vec![
+            format!("https://firefox-settings-attachments.cdn.mozilla.net/{location}"),
+            format!("https://nowsub-models.magiconch.com/bergamot-int8/v1/{direction}/{name}"),
+        ];
+        if direction == "zh-en" {
+            sources.extend(hf(
+                &format!("TiberiuCristianLeon/Bergamot/resolve/18008da9d2922dde09dae47f5fee71cac4253701/base-memory/zhen/{name}"),
+                &hub_hosts,
+            ));
+            sources.extend(hf(
+                &format!("AbrahamPJ/nightmare-translate/resolve/44153b448069f058857efa1dd11516a4427a89da/zhen/{name}"),
+                &hub_hosts,
+            ));
+        } else if name != "lex.50.50.enzh.s2t.bin" {
+            // The community mirror carries a different English-to-Chinese shortlist.
+            sources.extend(hf(
+                &format!("TiberiuCristianLeon/Bergamot/resolve/18008da9d2922dde09dae47f5fee71cac4253701/base-memory/enzh/{name}"),
+                &hub_hosts,
+            ));
+        }
+        Asset {
+            path: name,
+            size,
+            hash,
+            sources,
+        }
     };
     let mut models = match direction {
         "zh-en" => vec![
@@ -186,7 +213,7 @@ pub fn translation(direction: &str, runtime: &Path, state: &Path) -> Vec<Asset> 
         ],
         "yue-zh" => {
             let hash = "4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7";
-            let mut sources = hf(&format!("tencent/HY-MT1.5-1.8B-GGUF/resolve/0d49e6cb9e01f6c0896186fc3c6f261cac94f9dd/{HY_FILE}"), &hub_hosts[..2]);
+            let mut sources = hf(&format!("tencent/HY-MT1.5-1.8B-GGUF/resolve/0d49e6cb9e01f6c0896186fc3c6f261cac94f9dd/{HY_FILE}"), &hub_hosts);
             sources.push(format!("https://modelscope.cn/models/Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF/resolve/master/{HY_FILE}"));
             sources.extend(hf(
                 &format!("zanish-labs/HY-MT1.5-1.8B-GGUF/resolve/main/{HY_FILE}"),
