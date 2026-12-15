@@ -40,6 +40,7 @@ $download.ExitCode
 - 粤语转普通话的腾讯原版文件另有 [hf-mirror.net](https://hf-mirror.net/) 和 [AI 快站](https://aifasthub.com/) 备用直链。
 - 中日双向为 Marian INT8。中日双向共用的两套词表各有 11 个内置直链，来源包括 NowSub 官网模型站、Hugging Face、[HF-Mirror](https://hf-mirror.com/)、[hf-mirror.net](https://hf-mirror.net/) 和 [AI 快站](https://aifasthub.com/)。下载后校验 SHA-256。
 - 四个 ONNX 权重在 [NowSub！模型下载](https://nowsub-models.magiconch.com/marian-int8/v1/index.html)、[GitHub 模型镜像](https://github.com/itorr/nowsub-models/releases/tag/marian-int8-v1) 和 [Hugging Face 模型仓库](https://huggingface.co/itorr/nowsub-models/tree/b40d74821d4b7fc4ba4cc7a3ec0e8b0f08c6c1c8) 单独分发。客户端还内置 `hf-mirror.com`、`hf-mirror.net` 和 `aifasthub.com` 的 ONNX 直链。所有入口提供相同文件，支持 Range 分块下载，完成后校验 SHA-256。
+- 四个 ONNX 权重还可通过 [GH-Proxy](https://gh-proxy.com/) 和 [GHFast](https://ghfast.top/) 下载。两条线路均转发同一 GitHub Release 的文件，每个权重的完整文件已通过 SHA-256 校验。
 - 模型域名使用 R2 标准存储。Cloudflare 仅对 `/marian-int8/v1/` 下的 ONNX 文件启用边缘缓存，并去除分块请求的查询参数，使同一文件的多个 Range 共用缓存。更新权重时使用新版本目录。
 - 现用的四个 Marian INT8 ONNX 文件由原始权重导出，截至 2026-11-29，两个原仓库的公开提交和讨论中都没有这些 ONNX 文件。已用 HTTP Range 验证仍可下载[中→日原始权重](https://huggingface.co/shun89/opus-mt-zh-ja/blob/4d6641c993017ec68c740c138b57d8c93b26124f/pytorch_model.bin)和[日→中原始权重](https://huggingface.co/shun89/opus-mt-ja-zh/blob/0728b51b9be02330f7bce262a4d47f611fd3a2a4/pytorch_model.bin)，两者均为 PyTorch 格式。两个仓库都有未合并的 Safetensors 转换提交。
 - 中→日首个包含权重的版本 `4d6641c` 标注 Apache-2.0。下一次提交只修改 README，删除了许可字段。上述版本与当前版本的 PyTorch 权重 SHA-256 均为 `e6917f037f89db37dc3c2779d17471d9b3de24d601364242398a9a64c1be8fc6`，与本地原始文件一致。日→中当前版本仍标注 Apache-2.0。

@@ -68,11 +68,18 @@ pub fn translation(direction: &str, runtime: &Path, state: &Path) -> Vec<Asset> 
         "aifasthub.com",
     ];
     let marian = |name, size, hash| {
+        let github = format!(
+            "https://github.com/itorr/nowsub-models/releases/download/marian-int8-v1/{direction}-{name}"
+        );
         let mut sources = vec![
             format!("https://nowsub-models.magiconch.com/marian-int8/v1/{direction}/{name}"),
-            format!("https://github.com/itorr/nowsub-models/releases/download/marian-int8-v1/{direction}-{name}"),
+            github.clone(),
         ];
         sources.extend(hf(&format!("{hub}/{direction}/{name}"), &hub_hosts));
+        sources.extend(
+            ["https://gh-proxy.com", "https://ghfast.top"]
+                .map(|mirror| format!("{mirror}/{github}")),
+        );
         Asset {
             path: name,
             size,
