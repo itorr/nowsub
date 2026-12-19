@@ -377,11 +377,11 @@ pub fn run(
                     vad.reset();
                     compander.reset();
                 }
-                let (samples, peak, learned) = compander.process_chunk(chunk, resampler.as_ref());
+                let (samples, level, learned) = compander.process_chunk(chunk, resampler.as_ref());
                 if let Some(sample) = learned {
                     ws.finish_learning(sample);
                 }
-                ws.observe_input(peak, resync);
+                ws.observe_input(level, resync);
                 buffer.extend_from_slice(&samples);
             }
             Err(RecvTimeoutError::Timeout) => {}

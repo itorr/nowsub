@@ -18,7 +18,7 @@ use tungstenite::{Error, Message, WebSocket};
 use crate::caption_style::{StyleState, MAX_STYLE_MESSAGE};
 use crate::cli::LIVE_LANGUAGES;
 use crate::control::{self, Command, TranslationRequest};
-use crate::dsp::{DspSettings, DspState, NoiseSample};
+use crate::dsp::{DspSettings, DspState, InputLevel, NoiseSample};
 use crate::input_control::Request as InputRequest;
 
 const QUEUE_CAP: usize = 128;
@@ -96,7 +96,7 @@ struct DropWarn {
 pub struct WsHandle {
     tx: SyncSender<Outbound>,
     warn: Arc<Mutex<DropWarn>>,
-    input_peak: Arc<Mutex<Option<f32>>>,
+    input_peak: Arc<Mutex<Option<InputLevel>>>,
     input_dsp: Arc<Mutex<DspSettings>>,
 }
 
@@ -117,13 +117,18 @@ impl WsHandle {
         let _ = self.tx.try_send(Outbound::Noise(sample));
     }
 
-    pub fn observe_input(&self, peak: f32, reset: bool) {
+    pub(crate) fn observe_input(&self, level: InputLevel, reset: bool) {
         // 没有客户端测试时跳过采样；电平显示不能阻塞识别。
         let Ok(mut meter) = self.input_peak.try_lock() else {
             return;
         };
         if let Some(previous) = meter.as_mut() {
-            *previous = if reset { peak } else { previous.max(peak) };
+            if reset {
+                *previous = level;
+            } else {
+                previous.peak = previous.peak.max(level.peak);
+                previous.blocked_peak = previous.blocked_peak.max(level.blocked_peak);
+            }
         }
     }
 
@@ -579,7 +584,7 @@ fn run_standalone_server(
     stop: &AtomicBool,
     language: Option<&LanguageSelection>,
     commands: Option<&SyncSender<Command>>,
-    input_peak: &Mutex<Option<f32>>,
+    input_peak: &Mutex<Option<InputLevel>>,
     input_dsp: &Mutex<DspSettings>,
     mut styles: StyleState,
     mut dsp: DspState,
@@ -683,10 +688,17 @@ fn run_standalone_server(
         if last_level.elapsed() >= Duration::from_millis(60) {
             last_level = Instant::now();
             let enabled = clients.iter().any(|client| client.input_meter);
-            let peak = std::mem::replace(&mut *input_peak.lock().unwrap(), enabled.then_some(0.0));
+            let level = std::mem::replace(
+                &mut *input_peak.lock().unwrap(),
+                enabled.then(InputLevel::default),
+            );
             if enabled {
-                let message =
-                    json!({"type":"inputLevel","peak":peak.unwrap_or_default()}).to_string();
+                let level = level.unwrap_or_default();
+                let mut message = json!({"type":"inputLevel","peak":level.peak});
+                if level.blocked_peak > 0.0 {
+                    message["blockedPeak"] = json!(level.blocked_peak);
+                }
+                let message = message.to_string();
                 clients.retain_mut(|client| {
                     !client.input_meter
                         || keep_socket(client.socket.send(Message::Text(message.clone())))
@@ -839,18 +851,19 @@ mod tests {
     }
 
     #[test]
-    fn input_meter_accumulates_processed_peaks_only_while_enabled() {
+    fn input_meter_accumulates_processed_and_blocked_peaks_only_while_enabled() {
         let handle = make_handle(sync_channel(1).0);
-        handle.observe_input(1.0, false);
+        let level = |peak, blocked_peak| InputLevel { peak, blocked_peak };
+        handle.observe_input(level(1.0, 0.1), false);
         assert_eq!(*handle.input_peak.lock().unwrap(), None);
-        *handle.input_peak.lock().unwrap() = Some(0.0);
-        handle.observe_input(0.75, true);
-        handle.observe_input(0.1, false);
-        assert_eq!(*handle.input_peak.lock().unwrap(), Some(0.75));
-        handle.observe_input(1.0, false);
-        assert_eq!(*handle.input_peak.lock().unwrap(), Some(1.0));
-        handle.observe_input(0.25, true);
-        assert_eq!(*handle.input_peak.lock().unwrap(), Some(0.25));
+        *handle.input_peak.lock().unwrap() = Some(InputLevel::default());
+        handle.observe_input(level(0.75, 0.0), true);
+        handle.observe_input(level(0.1, 0.02), false);
+        assert_eq!(*handle.input_peak.lock().unwrap(), Some(level(0.75, 0.02)));
+        handle.observe_input(level(1.0, 0.01), false);
+        assert_eq!(*handle.input_peak.lock().unwrap(), Some(level(1.0, 0.02)));
+        handle.observe_input(level(0.25, 0.0), true);
+        assert_eq!(*handle.input_peak.lock().unwrap(), Some(level(0.25, 0.0)));
     }
 
     #[test]

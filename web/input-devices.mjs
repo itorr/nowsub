@@ -26,6 +26,7 @@ export function mountInputDevices(row, t, call) {
   const lockedInput = row.querySelector('.input-device-locked');
   const lockedDetail = lockedInput.querySelector('small');
   const level = row.querySelector('#input-level');
+  const track = row.querySelector('.input-meter-track');
   const db = row.querySelector('#input-db');
   const gate = row.querySelector('#input-gate');
   const gateValue = row.querySelector('#input-gate-value');
@@ -57,18 +58,30 @@ export function mountInputDevices(row, t, call) {
     void call('setInputDsp', { ...patch, editId: id });
   }
 
-  function showLevel(peak) {
-    const decibels = Number.isFinite(peak) && peak > 0 ? 20 * Math.log10(Math.min(peak, 1)) : -Infinity;
+  function toDb(peak) {
+    return Number.isFinite(peak) && peak > 0 ? 20 * Math.log10(Math.min(peak, 1)) : -Infinity;
+  }
+
+  function position(value) {
+    return `${100 * (Math.max(gate.min, value) - gate.min) / (gate.max - gate.min)}%`;
+  }
+
+  function showLevel(peak, blockedPeak) {
+    const decibels = toDb(peak);
     level.value = metering ? Math.max(level.min, decibels) : Number(level.min);
+    // Only show the blocked input when the processed peak is below the meter floor.
+    const blocked = metering && decibels < level.min ? toDb(blockedPeak) : -Infinity;
+    track.style.setProperty('--blocked-width', position(blocked));
     const numberText = Number.isFinite(decibels) ? Math.round(decibels) : '−∞';
     db.textContent = metering ? `${numberText} dB` : '—';
     level.setAttribute('aria-valuetext', metering ? `${numberText} dBFS` : '—');
   }
 
   function renderGate() {
+    level.low = Number(gate.value);
     gateValue.textContent = gate.value === gate.min ? t('inputGateOff', '关') : `${gate.value} dB`;
     gate.setAttribute('aria-valuetext', gateValue.textContent);
-    gateValue.closest('.input-popup').style.left = `${100 * (gate.value - gate.min) / (gate.max - gate.min)}%`;
+    track.style.setProperty('--gate-position', position(gate.value));
   }
 
   function renderGain() {
@@ -326,7 +339,7 @@ export function mountInputDevices(row, t, call) {
       visible = Boolean(next);
       syncMeter();
     },
-    updateLevel(peak) { if (metering) showLevel(peak); },
+    updateLevel(peak, blockedPeak) { if (metering) showLevel(peak, blockedPeak); },
     updateDsp(item) { applyDsp(item); },
     update(item) {
       const next = Array.isArray(item.devices) ? item.devices.filter(entry => typeof entry?.id === 'string') : [];

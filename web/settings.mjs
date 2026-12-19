@@ -644,7 +644,7 @@ export function mountSettings(host) {
         inputDevices.updateDsp(item);
         break;
       case 'inputLevel':
-        inputDevices.updateLevel(item.peak);
+        inputDevices.updateLevel(item.peak, item.blockedPeak);
         break;
       case 'welcome': {
         const wasActive = welcomeState.active;

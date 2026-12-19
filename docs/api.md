@@ -35,7 +35,7 @@
 {"type":"set_input","id":"default"}
 ```
 
-`inputs` 中的 `inputMeter: true` 表示支持电平表。本机客户端可发送 `{"type":"set_input_meter","enabled":true}` 订阅单声道峰值。测量点在噪声门与频谱降噪之后、压缩与限幅之前。仅订阅连接收到 `{"type":"inputLevel","peak":0.5}`，`peak` 为最近约 60 毫秒内的最大绝对振幅，范围为 0 到 1。发送 `enabled: false` 或断开连接即可停止。
+`inputs` 中的 `inputMeter: true` 表示支持电平表。本机客户端可发送 `{"type":"set_input_meter","enabled":true}` 订阅单声道峰值。测量点在噪声门与频谱降噪之后、压缩与限幅之前。仅订阅连接收到 `{"type":"inputLevel","peak":0.5}`，`peak` 为最近约 60 毫秒内的最大绝对振幅，范围为 0 到 1。若噪声门在此期间拦截了输入，消息还会附带 `blockedPeak`，表示门关闭期间增益后的门前峰值（0 到 1），仅用于显示被拦截的活动。发送 `enabled: false` 或断开连接即可停止。
 
 ```json
 {"type":"set_input_dsp","gateDb":-36,"gainDb":6}

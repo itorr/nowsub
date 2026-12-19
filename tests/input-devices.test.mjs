@@ -21,6 +21,7 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
     return nodes.get(key);
   }
   const level = node('#input-level');
+  const track = node('.input-meter-track');
   level.min = -60;
   const gate = node('#input-gate');
   gate.min = '-60';
@@ -79,7 +80,8 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   gate.dispatchEvent(new Event('pointerenter'));
   assert.equal(gain.dataset.keyboard, undefined);
 
-  assert.equal(node('.input-popup').style.left, '40%');
+  assert.equal(track.style.getPropertyValue('--gate-position'), '40%');
+  assert.equal(level.low, -36);
   assert.equal(gate.getAttribute('aria-valuetext'), '-36 dB');
   assert.equal(gain.getAttribute('aria-valuetext'), '+6 dB');
   // The service already gated and denoised the signal.
@@ -96,9 +98,16 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   const gateId = expectEdit({ gateDb: -30 });
   gate.dispatchEvent(new Event('pointerup'));
   expectEdit({ flush: true });
-  assert.equal(node('.input-popup').style.left, '50%');
+  assert.equal(track.style.getPropertyValue('--gate-position'), '50%');
+  assert.equal(level.low, -30);
   assert.equal(node('#input-db').textContent, '-40 dB');
+  inputs.updateLevel(0, 0.01);
+  assert.equal(level.value, -60);
+  assert.equal(node('#input-db').textContent, '−∞ dB');
+  assert.equal(level.getAttribute('aria-valuetext'), '−∞ dBFS');
+  assert.equal(track.style.getPropertyValue('--blocked-width'), `${100 * 20 / 60}%`);
   inputs.updateLevel(0);
+  assert.equal(track.style.getPropertyValue('--blocked-width'), '0%');
   assert.equal(node('#input-db').textContent, '−∞ dB');
   gain.value = '32';
   gain.dispatchEvent(new Event('input'));
@@ -186,6 +195,7 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   gate.value = '-60';
   gate.dispatchEvent(new Event('input'));
   expectEdit({ gateDb: -60 });
+  assert.equal(level.low, -60);
   inputs.updateLevel(0.025);
   assert.equal(node('#input-db').textContent, '-32 dB');
 });

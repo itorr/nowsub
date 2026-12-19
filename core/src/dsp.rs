@@ -265,6 +265,12 @@ impl DspState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct InputLevel {
+    pub peak: f32,
+    pub blocked_peak: f32,
+}
+
 pub(crate) struct Compander {
     settings: DspSettings,
     gain_linear: f32,
@@ -329,7 +335,7 @@ impl Compander {
         &mut self,
         chunk: AudioChunk,
         resampler: Option<&LinearResampler>,
-    ) -> (Vec<f32>, f32, Option<NoiseSample>) {
+    ) -> (Vec<f32>, InputLevel, Option<NoiseSample>) {
         // Learning only sees fresh input. Recognition still receives every queued block.
         let learned = self.learn_chunk(&chunk);
         let mut samples = if let Some(r) = resampler {
@@ -337,8 +343,8 @@ impl Compander {
         } else {
             chunk.samples
         };
-        let peak = self.process(&mut samples, 16000.0);
-        (samples, peak, learned)
+        let level = self.process(&mut samples, 16000.0);
+        (samples, level, learned)
     }
 
     fn learn_chunk(&mut self, chunk: &AudioChunk) -> Option<NoiseSample> {
@@ -390,10 +396,11 @@ impl Compander {
     }
 
     /// Processes 16 kHz mono PCM (gain -> gate -> spectral denoise -> compressor -> limiter)
-    /// and returns the post-denoise, pre-compression peak clamped to [0, 1].
-    pub fn process(&mut self, samples: &mut [f32], sample_rate: f32) -> f32 {
+    /// and meters the post-denoise peak separately from input blocked by the gate.
+    pub fn process(&mut self, samples: &mut [f32], sample_rate: f32) -> InputLevel {
+        let mut level = InputLevel::default();
         if samples.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
-            return 0.0;
+            return level;
         }
         let target_gain = db_to_lin(self.settings.gain_db);
         let gain_coeff = coeff(GAIN_SMOOTH_S, sample_rate);
@@ -417,7 +424,6 @@ impl Compander {
             .as_deref()
             .filter(|_| self.settings.denoise);
 
-        let mut peak = 0.0_f32;
         for sample in samples {
             let input = if sample.is_finite() { *sample } else { 0.0 };
 
@@ -446,6 +452,7 @@ impl Compander {
                 if self.gate_open {
                     1.0
                 } else {
+                    level.blocked_peak = level.blocked_peak.max(abs_gained);
                     0.0
                 }
             };
@@ -457,7 +464,7 @@ impl Compander {
             if let Some(profile) = profile {
                 gated = self.denoiser.process(gated, self.gain_linear, profile);
             }
-            peak = peak.max(gated.abs());
+            level.peak = level.peak.max(gated.abs());
 
             // 3. Soft-knee voice compressor tuned for human speech.
             self.comp_env = follow(self.comp_env, gated.abs(), comp_atk, comp_rel);
@@ -476,7 +483,9 @@ impl Compander {
             *sample = (compressed * lim_gr).clamp(-ceiling, ceiling);
         }
 
-        peak.min(1.0)
+        level.peak = level.peak.min(1.0);
+        level.blocked_peak = level.blocked_peak.min(1.0);
+        level
     }
 }
 
@@ -719,15 +728,22 @@ mod tests {
         let quiet_amp = db_to_lin(-40.0);
         let mut quiet = vec![quiet_amp; 4000];
         let meter = dsp.process(&mut quiet, 16000.0);
-        assert_eq!(meter, 0.0);
+        assert_eq!(meter.peak, 0.0);
+        assert_eq!(meter.blocked_peak, quiet_amp);
         assert_eq!(peak_of(&quiet[2000..]), 0.0);
 
         // -20 dBFS tone is above -30 dB gate -> opens and passes cleanly.
         let loud_amp = db_to_lin(-20.0);
         let mut loud = vec![loud_amp; 4000];
         let meter = dsp.process(&mut loud, 16000.0);
-        assert!((meter - loud_amp).abs() < 1e-4);
+        assert!((meter.peak - loud_amp).abs() < 1e-4);
         assert!(peak_of(&loud[2000..]) > loud_amp * 0.7);
+
+        // The gate holds open briefly after speech even below threshold.
+        quiet.fill(quiet_amp);
+        let held = dsp.process(&mut quiet[..800], 16000.0);
+        assert_eq!(held.blocked_peak, 0.0);
+        assert!(held.peak > 0.0);
     }
 
     #[test]
@@ -742,12 +758,12 @@ mod tests {
         dsp.set_settings(state.settings());
         let mut samples = hum.clone();
         dsp.process(&mut samples[..16000], 16000.0);
-        let filtered = dsp.process(&mut samples[16000..], 16000.0);
+        let filtered = dsp.process(&mut samples[16000..], 16000.0).peak;
         assert!(filtered > 0.0 && filtered < 0.004);
         assert!((filtered - peak_of(&samples[16000..])).abs() < 1e-5);
         state.apply(&json!({"denoise": false}));
         dsp.set_settings(state.settings());
-        let bypassed = dsp.process(&mut hum, 16000.0);
+        let bypassed = dsp.process(&mut hum, 16000.0).peak;
         assert!((bypassed - 0.02).abs() < 1e-5);
     }
 
@@ -760,7 +776,7 @@ mod tests {
         // -24 dBFS + 12 dB gain = -12 dBFS on meter (~0.251).
         let mut medium = vec![db_to_lin(-24.0); 4000];
         let meter = dsp.process(&mut medium, 16000.0);
-        assert!((meter - db_to_lin(-12.0)).abs() < 0.01);
+        assert!((meter.peak - db_to_lin(-12.0)).abs() < 0.01);
 
         // Very hot input stays smoothly limited under 0 dBFS.
         dsp.set_settings(DspSettings {
@@ -769,7 +785,7 @@ mod tests {
         });
         let mut hot = vec![0.9; 4000];
         let meter = dsp.process(&mut hot, 16000.0);
-        assert_eq!(meter, 1.0);
+        assert_eq!(meter.peak, 1.0);
         assert!(peak_of(&hot) <= db_to_lin(LIMITER_CEILING_DB));
     }
 
@@ -783,7 +799,7 @@ mod tests {
                 });
                 let mut samples = [0.0; 1024];
                 samples[1000] = impulse;
-                assert_eq!(dsp.process(&mut samples, 16000.0), 1.0);
+                assert_eq!(dsp.process(&mut samples, 16000.0).peak, 1.0);
                 assert!(samples[1000] * impulse > 0.7);
                 assert!(peak_of(&samples) <= db_to_lin(LIMITER_CEILING_DB));
             }
@@ -813,8 +829,8 @@ mod tests {
     fn non_finite_input_does_not_poison_dsp_state() {
         let mut dsp = Compander::new(DspSettings::default());
         let mut samples = vec![f32::NAN, f32::INFINITY, -f32::INFINITY, 0.2, 0.2];
-        let peak = dsp.process(&mut samples, 16000.0);
-        assert!(peak.is_finite());
+        let level = dsp.process(&mut samples, 16000.0);
+        assert!(level.peak.is_finite() && level.blocked_peak.is_finite());
         assert!(samples.iter().all(|s| s.is_finite()));
     }
 }
