@@ -28,3 +28,10 @@ static API: InputApi = InputApi {
 pub extern "C" fn nowsub_input_v1() -> *const InputApi {
     &API
 }
+
+/// # Safety
+/// `stream` must be a live handle returned by this module.
+#[no_mangle]
+pub unsafe extern "C" fn nowsub_input_block_age_ns_v1(stream: Handle) -> u64 {
+    InputStream::block_age_ns(stream)
+}

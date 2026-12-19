@@ -270,7 +270,11 @@ export function mountSettings(host) {
   let patch = {};
   let frame = 0;
   let readInputs = false;
+  let currentPage = 'general';
   const dragging = new Set();
+  function syncInputMeterVisibility() {
+    inputDevices.setVisible(currentPage === 'general' && !welcomeState.active && !inputRow.hidden);
+  }
   function updateTitle(option = navigation.querySelector('[aria-current="page"]')) {
     title.textContent = t(option.dataset.i18nPageTitle, option.dataset.title);
   }
@@ -279,6 +283,8 @@ export function mountSettings(host) {
   navigation.addEventListener('click', event => {
     const selected = event.target.closest('[data-page]');
     if (!selected || selected.hasAttribute('aria-current')) return;
+    currentPage = selected.dataset.page;
+    syncInputMeterVisibility();
     updateTitle(selected);
     panel.scrollTop = 0;
     for (const option of navigation.querySelectorAll('[data-page]')) {
@@ -591,12 +597,12 @@ export function mountSettings(host) {
             return row;
           }));
         }
-        inputRow.hidden = Boolean(item.hostInput);
+        syncInputMeterVisibility();
         for (const button of effectFiles) button.disabled = !item.hostEffects?.[button.dataset.effectFile];
         welcomeFxAvailable = Boolean(item.hostEffects?.fx);
         renderWelcome();
         hostEffects.querySelector('p').hidden = effectFiles.every(button => !button.disabled);
-        if (!item.hostInput && !item.demo && !readInputs) {
+        if (!item.demo && !readInputs) {
           readInputs = true;
           void call('getInputs');
         }
@@ -634,10 +640,17 @@ export function mountSettings(host) {
         welcomeInputs = item;
         renderWelcome();
         break;
+      case 'inputDsp':
+        inputDevices.updateDsp(item);
+        break;
+      case 'inputLevel':
+        inputDevices.updateLevel(item.peak, item.blockedPeak);
+        break;
       case 'welcome': {
         const wasActive = welcomeState.active;
         welcomeState = item;
         renderWelcome();
+        syncInputMeterVisibility();
         if (wasActive && !item.active) {
           navigation.querySelector('[data-page="general"]').click();
           panel.scrollTop = 0;

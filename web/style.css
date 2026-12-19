@@ -356,13 +356,18 @@ legend { padding: 0; color: var(--muted); font-size: 12px; }
 .settings-popover button { width: 100%; min-width: 0; min-height: 31px; background: transparent; text-align: start; overflow: hidden; text-overflow: ellipsis; }
 .settings-popover button:hover, .settings-popover button:focus-visible { background: var(--raised); }
 
+#input-row { row-gap: var(--setting-row-gap); }
+.input-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center; gap: 8px; min-width: 0; }
+.input-select { min-width: 0; }
 #input-device, .input-device-locked {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  width: 100%;
   min-width: 0;
-  height: 43px;
+  height: 36px;
+  padding-block: 1px;
   text-align: start;
 }
 .input-device-locked {
@@ -381,6 +386,129 @@ legend { padding: 0; color: var(--muted); font-size: 12px; }
   .input-device-motion i:nth-child(3) { transform: scaleY(.9); }
 }
 #input-device::after { content: '▾'; color: var(--muted); }
+.input-activity {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 40px 28px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+#input-learn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted);
+}
+#input-learn[aria-pressed="true"] { color: var(--mint); background: var(--selected); }
+#input-learn[aria-busy="true"] { color: var(--gold); border-color: currentColor; }
+#input-learn[aria-pressed="false"][aria-busy="false"]::after {
+  content: "";
+  position: absolute;
+  width: 2px;
+  height: 21px;
+  border-radius: 2px;
+  background: currentColor;
+  box-shadow: 0 0 0 1.5px var(--raised);
+  transform: rotate(-45deg);
+}
+.input-meter-track { position: relative; display: grid; align-items: center; grid-template-columns: minmax(0, 1fr); --below-gate: #999; }
+.input-meter-track::after {
+  content: "";
+  grid-area: 1 / 1;
+  pointer-events: none;
+  width: min(var(--blocked-width, 0%), var(--gate-position, 0%));
+  height: 6px;
+  border-radius: 3px;
+  background: var(--below-gate);
+}
+#input-db { white-space: nowrap; text-align: center; }
+.input-popup {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% + 5px);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--raised);
+  box-shadow: 0 2px 8px #0005;
+  color: var(--text);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.input-activity input:not(:hover, :active, [data-keyboard]) + .input-popup,
+.input-activity:has(input[data-keyboard]) input:not([data-keyboard], :active) + .input-popup,
+.input-activity input:disabled + .input-popup { display: none; }
+.input-meter-track .input-popup { left: var(--gate-position); transform: translateX(-50%); }
+.gain-knob .input-popup { right: 50%; transform: translateX(min(50%, var(--gain-room, 30px))); }
+#input-dsp-status { grid-column: 1 / 2; justify-self: center; }
+/* Keep the status centered over Learn when the gate thumb approaches it. */
+.input-activity:has(#input-gate:enabled:is(:hover, :active, [data-keyboard])) #input-dsp-status {
+  bottom: calc(100% + 33px);
+}
+@media (max-width: 700px) {
+  .input-activity { gap: 4px; }
+  .input-activity:has(#input-gain:enabled:is(:hover, :active, [data-keyboard])) #input-dsp-status {
+    bottom: calc(100% + 33px);
+  }
+}
+#input-level {
+  grid-area: 1 / 1;
+  pointer-events: none;
+  appearance: none;
+  width: 100%;
+  height: 12px;
+  border: 0;
+  background: linear-gradient(var(--edge) 0 0) center / 100% 2px no-repeat;
+}
+#input-level::-webkit-meter-bar { background: transparent; border: 0; }
+#input-level::-webkit-meter-optimum-value { background: var(--mint); border-radius: 3px; }
+#input-level::-webkit-meter-suboptimum-value { background: var(--below-gate); border-radius: 3px; }
+#input-level::-moz-meter-bar { height: 6px; margin-block: 3px; background: var(--mint); border-radius: 3px; }
+#input-level:-moz-meter-sub-optimum::-moz-meter-bar { background: var(--below-gate); }
+#input-gate {
+  grid-area: 1 / 1;
+  z-index: 1;
+  appearance: none;
+  /* Center the thumb on the meter's endpoints at -60 and 0 dBFS. */
+  width: calc(100% + 4px);
+  min-width: 0;
+  height: 28px;
+  margin: 0 -2px;
+  background: transparent;
+}
+#input-gate:not(:disabled) { cursor: ew-resize; }
+#input-gate::-webkit-slider-thumb { appearance: none; width: 4px; height: 18px; border-radius: 2px; background: var(--gold); }
+#input-gate::-moz-range-thumb { width: 4px; height: 18px; border: 0; border-radius: 2px; background: var(--gold); }
+.gain-knob {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: conic-gradient(from 225deg, var(--mint) var(--gain-arc), var(--edge) 0 270deg, transparent 0);
+}
+.gain-knob::before, .gain-knob::after { content: ""; position: absolute; pointer-events: none; }
+.gain-knob::before { inset: 3px; border-radius: 50%; background: var(--raised); box-shadow: 0 0 0 1px var(--page); }
+.gain-knob::after {
+  inset: 5px 13px 17px;
+  border-radius: 2px;
+  background: var(--focus);
+  transform-origin: 50% 9px;
+  transform: rotate(calc(var(--gain-arc) - 135deg));
+}
+.gain-knob:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.gain-knob:has(:disabled) { opacity: .65; }
+#input-gain { width: 100%; height: 100%; margin: 0; opacity: 0; touch-action: none; }
+#input-gain:not(:disabled) { cursor: ns-resize; }
 .input-device-text { display: grid; min-width: 0; line-height: 1.2; }
 .input-device-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .input-device-text small { font-size: 12px; color: var(--muted); }

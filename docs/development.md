@@ -17,7 +17,7 @@
 pwsh -File scripts/build.ps1
 ```
 
-脚本以低优先级串行构建，默认把运行文件放到 `dist/runtime/`。
+脚本以低优先级串行构建，默认把运行文件放到 `dist/runtime/`。桌面程序内置输入电平表和频谱降噪，无需额外构建参数。
 
 桌面和识别服务共用 `NowSub.exe`，输入、识别和翻译模块放在 `modules/`。
 运行 `dist/runtime/NowSub.exe --demo` 可预览字幕样式。

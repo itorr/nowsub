@@ -16,6 +16,7 @@ use std::{
     thread,
 };
 use url::Url;
+use nowsub_core::dsp::{GAIN_MAX_DB, GAIN_MIN_DB, GATE_MAX_DB, GATE_MIN_DB};
 use nowsub_core::segmentation::{Segmentation, STATE_KEY as SEGMENTATION_KEY};
 use nowsub_state::log;
 
@@ -220,6 +221,7 @@ struct App {
     window: Value,
     spout_enabled: bool,
     snapshot: HashMap<String, Value>,
+    pending_dsp: connection::PendingDsp,
     startup_status: Option<String>,
     skins: skin::Library,
     installed: bool,
@@ -315,6 +317,25 @@ impl App {
     }
     fn command(&self, value: Value) {
         let _ = self.connection.send(value);
+    }
+    fn flush_input_dsp(&mut self) {
+        if self.demo || self.connection_commands.is_some() || (!self.local && self.pending_dsp.is_empty()) {
+            return;
+        }
+        // Another controller may own the final pending edit when we stop the child.
+        self.command(json!({"type":"set_input_dsp","flush":true,"editId":u64::MAX}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+        while let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+            let Ok(event) = self.pending.recv_timeout(wait) else { break };
+            if let Notice::Frame(message) = event {
+                if message["type"] == "inputDsp" {
+                    self.pending_dsp.acknowledge(&message);
+                    if message["ack"] == u64::MAX {
+                        break;
+                    }
+                }
+            }
+        }
     }
     fn publish_welcome(&mut self, error: Option<&str>) {
         self.publish(json!({
@@ -657,9 +678,7 @@ impl App {
                     Err(error) => {
                         log::error("service", "startup_failed");
                         self.status(&error.to_string());
-                        if !self.host_input {
-                            self.publish(json!({"type":"inputs","offline":true}));
-                        }
+                        self.publish(json!({"type":"inputs","offline":true}));
                     }
                 }
             }
@@ -705,7 +724,7 @@ impl App {
                     }
                 }
             }
-            Notice::Frame(message) => match message["type"].as_str() {
+            Notice::Frame(mut message) => match message["type"].as_str() {
                 Some("caption")
                     if message["channel"]
                         .as_str()
@@ -721,6 +740,10 @@ impl App {
                     self.publish(message);
                 }
                 Some("inputs") => {
+                    self.snapshot.remove("inputDsp");
+                    if self.host_input {
+                        message["selectable"] = json!(false);
+                    }
                     self.handle_welcome_input(&message);
                     if let Some(error) = message["error"].as_str() {
                         self.status(error);
@@ -728,6 +751,11 @@ impl App {
                     self.publish(message);
                 }
                 Some("inputSelection") => self.handle_welcome_input(&message),
+                Some("inputDsp") => {
+                    self.pending_dsp.acknowledge(&message);
+                    self.publish(message);
+                }
+                Some("inputLevel") => post(1, json!({"kind":"event","data":message}), true),
                 Some("style") => self.publish(message),
                 _ => {}
             },
@@ -758,6 +786,7 @@ impl App {
                         "style",
                         "language",
                         "inputs",
+                        "inputDsp",
                         "translation",
                         "translationModules",
                         "caption",
@@ -825,9 +854,43 @@ impl App {
                 }
             }
             "getInputs" => {
-                if !self.host_input {
-                    self.command(json!({"type":"get_inputs"}));
+                self.command(json!({"type":"get_inputs"}));
+            }
+            "setInputMeter" if mode == 1 && !self.demo => {
+                let enabled = argument.as_bool().context(self.text("invalidInput"))?;
+                self.command(json!({"type":"set_input_meter","enabled":enabled}));
+            }
+            "setInputDsp" if mode == 1 && !self.demo => {
+                let mut command =
+                    serde_json::Map::from_iter([("type".into(), json!("set_input_dsp"))]);
+                if let Some(gate) = argument.get("gateDb") {
+                    let gate = gate
+                        .as_f64()
+                        .map(|v| v as f32)
+                        .filter(|v| v.is_finite() && (GATE_MIN_DB..=GATE_MAX_DB).contains(v))
+                        .context(self.text("invalidInput"))?;
+                    command.insert("gateDb".into(), json!(gate));
                 }
+                if let Some(gain) = argument.get("gainDb") {
+                    let gain = gain
+                        .as_f64()
+                        .map(|v| v as f32)
+                        .filter(|v| v.is_finite() && (GAIN_MIN_DB..=GAIN_MAX_DB).contains(v))
+                        .context(self.text("invalidInput"))?;
+                    command.insert("gainDb".into(), json!(gain));
+                }
+                for key in ["denoise", "learnNoise", "flush"] {
+                    if let Some(value) = argument.get(key) {
+                        ensure!(value.is_boolean(), "{}", self.text("invalidInput"));
+                        command.insert(key.into(), value.clone());
+                    }
+                }
+                ensure!(command.len() > 1, "{}", self.text("invalidInput"));
+                let id = argument["editId"].as_u64().context(self.text("invalidInput"))?;
+                command.insert("editId".into(), json!(id));
+                let command = Value::Object(command);
+                self.pending_dsp.remember(&command);
+                self.command(command);
             }
             "chooseWelcomeInput" if mode == 1 && self.first_run => {
                 let input = match argument.as_str() {
@@ -1426,6 +1489,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         window,
         spout_enabled,
         snapshot: Default::default(),
+        pending_dsp: Default::default(),
         startup_status: None,
         skins,
         installed,
@@ -1456,9 +1520,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         app.restore_translation();
         if local {
             app.start_core();
-            if !host_input {
-                app.command(json!({"type":"get_inputs"}));
-            }
+            app.command(json!({"type":"get_inputs"}));
         } else {
             app.connect();
         }
@@ -1481,11 +1543,22 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
             spout_height,
         )
     };
+    app.flush_input_dsp();
     app.stop.store(true, Ordering::Relaxed);
     for cancel in app.translation_tasks.iter().flatten() {
         cancel.store(true, Ordering::Relaxed);
     }
     app.service.shutdown();
+    // A fast quit can overtake the last slider event in the connection queue.
+    let unsaved = app.pending_dsp.changes();
+    if app.local && !unsaved.is_empty() {
+        if let Err(error) = nowsub_core::dsp::save_changes(&app.paths.state, &unsaved) {
+            log::error(
+                "config",
+                format_args!("input_dsp_shutdown_save_failed {error}"),
+            );
+        }
+    }
     log::info("desktop", format_args!("shutdown_complete code={code}"));
     if app.restart_requested {
         let mut restart_args = args.to_vec();
@@ -1659,6 +1732,10 @@ unsafe extern "C" fn ns_editing(app: *mut c_void, settings: bool, hover: bool) {
     let previous = app.snapshot.get("editing").and_then(|value| value["data"]["settings"].as_bool());
     if previous.unwrap_or(false) != settings {
         log::info("desktop", format_args!("settings_visible={settings}"));
+        // 关闭设置时 WebView 已释放，无法再由页面取消订阅。
+        if !settings && !app.demo {
+            app.command(json!({"type":"set_input_meter","enabled":false}));
+        }
     }
     if settings && app.installed && !app.update_scheduled {
         app.update_scheduled = true;

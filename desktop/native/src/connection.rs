@@ -14,6 +14,55 @@ use tungstenite::{stream::MaybeTlsStream, Message};
 use url::Url;
 use nowsub_state::log;
 
+#[derive(Default)]
+pub struct PendingDsp {
+    edits: std::collections::BTreeMap<&'static str, (u64, Value)>,
+    awaiting_save: Option<u64>,
+}
+
+impl PendingDsp {
+    pub fn remember(&mut self, command: &Value) {
+        // Only replay persistent controls, never a one-shot noise capture.
+        for key in ["gateDb", "gainDb", "denoise"] {
+            if let Some(value) = command.get(key) {
+                let id = command["editId"].as_u64().unwrap_or_default();
+                self.edits.insert(key, (id, value.clone()));
+            }
+        }
+    }
+
+    pub fn acknowledge(&mut self, message: &Value) {
+        let Some(ack) = message["ack"].as_u64() else {
+            return;
+        };
+        self.awaiting_save = (message["savePending"] == true).then_some(ack);
+        let unsaved = self.awaiting_save.is_some() || message["saveFailed"] == true;
+        self.edits.retain(|key, (id, value)| *id > ack || (unsaved && message[*key] == *value));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    pub fn changes(&self) -> Map<String, Value> {
+        self.edits.iter().map(|(key, (_, value))| ((*key).into(), value.clone())).collect()
+    }
+
+    fn replay(&self) -> Option<Value> {
+        let latest = self.edits.values().map(|(id, _)| *id).max()?;
+        let mut message = json!({"type":"set_input_dsp","editId":latest});
+        for (key, (id, value)) in &self.edits {
+            if self.awaiting_save.is_some_and(|ack| *id <= ack) {
+                // An accepted edit may have been superseded while disconnected.
+                message["flush"] = json!(true);
+            } else {
+                message[*key] = value.clone();
+            }
+        }
+        Some(message)
+    }
+}
+
 pub fn start(
     endpoint: Url,
     language: String,
@@ -25,6 +74,7 @@ pub fn start(
         let mut desired = [json!({"type":"set_language","lang":language}), Value::Null];
         let mut selected_input = None;
         let mut audcore_input = None;
+        let mut input_dsp = PendingDsp::default();
         let mut style = Map::new();
         let mut list_inputs = false;
         let mut connection_failed = false;
@@ -47,6 +97,7 @@ pub fn start(
                     .chain(list_inputs.then(|| json!({"type":"get_inputs"})))
                     .chain(selected_input.iter().cloned())
                     .chain(audcore_input.iter().cloned())
+                    .chain(input_dsp.replay())
                     .chain((!style.is_empty()).then(|| json!({"type":"set_style","data":style})));
                 if initial
                     .into_iter()
@@ -60,6 +111,7 @@ pub fn start(
                                 &mut desired,
                                 &mut selected_input,
                                 &mut audcore_input,
+                                &mut input_dsp,
                                 &mut style,
                                 &mut list_inputs,
                             );
@@ -71,6 +123,9 @@ pub fn start(
                             Ok(Message::Text(text)) if text.len() <= 65536 => {
                                 if let Ok(value) = serde_json::from_str(&text) {
                                     let value: Value = value;
+                                    if value["type"] == "inputDsp" {
+                                        input_dsp.acknowledge(&value);
+                                    }
                                     if value["type"] == "inputs" {
                                         if value["locked"] == true {
                                             saw_audcore = true;
@@ -110,6 +165,7 @@ pub fn start(
                     &mut desired,
                     &mut selected_input,
                     &mut audcore_input,
+                    &mut input_dsp,
                     &mut style,
                     &mut list_inputs,
                 );
@@ -120,6 +176,7 @@ pub fn start(
                     &mut desired,
                     &mut selected_input,
                     &mut audcore_input,
+                    &mut input_dsp,
                     &mut style,
                     &mut list_inputs,
                 );
@@ -133,6 +190,7 @@ fn remember(
     desired: &mut [Value; 2],
     input: &mut Option<Value>,
     audcore: &mut Option<Value>,
+    input_dsp: &mut PendingDsp,
     style: &mut Map<String, Value>,
     list: &mut bool,
 ) {
@@ -146,6 +204,7 @@ fn remember(
                 *input = Some(item.clone());
             }
         }
+        Some("set_input_dsp") => input_dsp.remember(item),
         Some("get_inputs") => *list = true,
         Some("set_style") => {
             if let Some(data) = item["data"].as_object() {

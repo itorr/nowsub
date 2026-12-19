@@ -4,6 +4,7 @@ mod audio;
 mod caption_style;
 mod cli;
 mod control;
+pub mod dsp;
 pub mod segmentation;
 mod input_control;
 mod modules;
@@ -60,21 +61,23 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result
         .live_language
         .then(|| Arc::new(ws::LanguageSelection::new(&args.sv_language())));
     let (command_tx, command_rx) = std::sync::mpsc::sync_channel(control::QUEUE_CAP);
-    let (ws, port) = ws::serve(
+    let (ws, port, server) = ws::serve(
         args.channel.clone(),
         stop.clone(),
         language.clone(),
         Some(command_tx),
         args.port,
     )?;
-    pipeline::run(&args, ws, stop, language.as_deref(), Some(command_rx), || {
+    let result = pipeline::run(&args, ws, stop.clone(), language.as_deref(), Some(command_rx), || {
         if std::env::var_os("NOWSUB_NOTIFY_READY").is_some() {
             use std::io::Write;
             let mut output = std::io::stdout().lock();
             let _ = writeln!(output, "NOWSUB_READY {port}").and_then(|_| output.flush());
         }
-    })?;
-    Ok(())
+    });
+    stop.store(true, Ordering::SeqCst);
+    server.join().map_err(|_| anyhow::anyhow!("字幕服务线程异常退出"))?;
+    result
 }
 
 /// 离线自检：读 wav 跑一次识别，打印结果后退出。不需要麦克风/WS。

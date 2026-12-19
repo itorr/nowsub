@@ -18,6 +18,7 @@ use tungstenite::{Error, Message, WebSocket};
 use crate::caption_style::{StyleState, MAX_STYLE_MESSAGE};
 use crate::cli::LIVE_LANGUAGES;
 use crate::control::{self, Command, TranslationRequest};
+use crate::dsp::{DspSettings, DspState, InputLevel, NoiseSample};
 use crate::input_control::Request as InputRequest;
 
 const QUEUE_CAP: usize = 128;
@@ -81,6 +82,7 @@ struct QueuedCaption {
 enum Outbound {
     Caption(QueuedCaption),
     Inputs(serde_json::Value),
+    Noise(NoiseSample),
 }
 
 /// 丢弃 final 的限流计数：避免连续丢弃时逐条刷屏，按时间窗汇总成一行。
@@ -94,9 +96,42 @@ struct DropWarn {
 pub struct WsHandle {
     tx: SyncSender<Outbound>,
     warn: Arc<Mutex<DropWarn>>,
+    input_peak: Arc<Mutex<Option<InputLevel>>>,
+    input_dsp: Arc<Mutex<DspSettings>>,
 }
 
 impl WsHandle {
+    pub fn dsp_settings(&self) -> DspSettings {
+        self.input_dsp.lock().unwrap().clone()
+    }
+
+    pub fn try_dsp_settings(&self) -> Option<DspSettings> {
+        self.input_dsp
+            .try_lock()
+            .ok()
+            .map(|settings| settings.clone())
+    }
+
+    pub fn finish_learning(&self, sample: NoiseSample) {
+        // A full queue expires the learning request without replacing the old profile.
+        let _ = self.tx.try_send(Outbound::Noise(sample));
+    }
+
+    pub(crate) fn observe_input(&self, level: InputLevel, reset: bool) {
+        // 没有客户端测试时跳过采样；电平显示不能阻塞识别。
+        let Ok(mut meter) = self.input_peak.try_lock() else {
+            return;
+        };
+        if let Some(previous) = meter.as_mut() {
+            if reset {
+                *previous = level;
+            } else {
+                previous.peak = previous.peak.max(level.peak);
+                previous.blocked_peak = previous.blocked_peak.max(level.blocked_peak);
+            }
+        }
+    }
+
     /// 非阻塞发送：队列满时丢弃。final 丢弃累计计数，最多每 WARN_EVERY 汇总打一行。
     pub fn send(&self, caption: Broadcast, language: Option<LanguageState>) {
         let is_final = caption.final_;
@@ -172,6 +207,8 @@ fn to_json(channel: &str, b: &Broadcast) -> String {
 fn make_handle(tx: SyncSender<Outbound>) -> WsHandle {
     WsHandle {
         tx,
+        input_peak: Arc::default(),
+        input_dsp: Arc::default(),
         warn: Arc::new(Mutex::new(DropWarn {
             last: Instant::now(),
             count: 0,
@@ -198,7 +235,7 @@ pub fn serve(
     language: Option<Arc<LanguageSelection>>,
     commands: Option<SyncSender<Command>>,
     port: u16,
-) -> anyhow::Result<(WsHandle, u16)> {
+) -> anyhow::Result<(WsHandle, u16, thread::JoinHandle<()>)> {
     let listener = bind_listener(port).map_err(|error| {
         nowsub_state::log::error("api", format_args!("listen_failed port={port} {error}"));
         error
@@ -208,7 +245,12 @@ pub fn serve(
     nowsub_state::log::info("api", format_args!("listening port={}", address.port()));
     eprintln!("NowSub API: ws://{address}/v1/captions");
     let (tx, rx) = sync_channel(QUEUE_CAP);
-    thread::Builder::new()
+    let dsp = DspState::load();
+    let handle = make_handle(tx);
+    *handle.input_dsp.lock().unwrap() = dsp.settings();
+    let input_peak = handle.input_peak.clone();
+    let input_dsp = handle.input_dsp.clone();
+    let worker = thread::Builder::new()
         .name("ws-standalone".into())
         .spawn(move || {
             run_standalone_server(
@@ -218,10 +260,13 @@ pub fn serve(
                 &stop,
                 language.as_deref(),
                 commands.as_ref(),
+                &input_peak,
+                &input_dsp,
                 StyleState::load(),
+                dsp,
             )
         })?;
-    Ok((make_handle(tx), address.port()))
+    Ok((handle, address.port(), worker))
 }
 
 struct CaptionEndpoint {
@@ -278,6 +323,9 @@ type CommandReplies = VecDeque<Receiver<serde_json::Value>>;
 struct Client {
     socket: ServerSocket,
     writable: bool,
+    input_meter: bool,
+    dsp_ack: Option<u64>,
+    dsp_reply: bool,
     input_revision: Option<u64>,
     pending: CommandReplies,
 }
@@ -315,6 +363,9 @@ impl Client {
         Some(Self {
             socket,
             writable,
+            input_meter: false,
+            dsp_ack: None,
+            dsp_reply: false,
             input_revision: None,
             pending: CommandReplies::default(),
         })
@@ -331,28 +382,33 @@ fn service_client(
     commands: Option<&SyncSender<Command>>,
     styles: &mut StyleState,
     style_changed: &mut bool,
+    dsp: &mut DspState,
 ) -> bool {
     let Client {
         socket,
         pending,
         writable,
+        input_meter,
+        dsp_ack,
+        dsp_reply,
         input_revision,
     } = client;
     while let Some(reply) = pending.front() {
         match reply.try_recv() {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
                 pending.pop_front();
-                if snapshot["type"] == "inputs"
-                    && !accept_inputs(input_revision, &snapshot, true)
-                {
-                    if snapshot["selection"].is_string() {
-                        let reply = json!({"type":"inputSelection","selection":snapshot["selection"],
-                            "active":snapshot["active"],"error":snapshot["error"]});
-                        if !keep_socket(socket.write(Message::Text(reply.to_string()))) {
-                            return false;
+                if snapshot["type"] == "inputs" {
+                    if !accept_inputs(input_revision, &snapshot, true) {
+                        if snapshot["selection"].is_string() {
+                            let reply = json!({"type":"inputSelection","selection":snapshot["selection"],
+                                "active":snapshot["active"],"error":snapshot["error"]});
+                            if !keep_socket(socket.write(Message::Text(reply.to_string()))) {
+                                return false;
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    dsp.attach(&mut snapshot);
                 }
                 if !keep_socket(socket.write(Message::Text(snapshot.to_string()))) {
                     return false;
@@ -386,6 +442,19 @@ fn service_client(
                         *style_changed = true;
                     } else if !keep_socket(socket.write(Message::Text(styles.snapshot()))) {
                         return false;
+                    }
+                    continue;
+                }
+                if message["type"] == "set_input_meter" {
+                    *input_meter = message["enabled"] == true;
+                    continue;
+                }
+                if message["type"] == "set_input_dsp" {
+                    dsp.apply(&message);
+                    *dsp_reply = true;
+                    if let Some(id) = message["editId"].as_u64() {
+                        // Ordered per connection. A later writer can win this same pass.
+                        *dsp_ack = Some(id);
                     }
                     continue;
                 }
@@ -515,7 +584,10 @@ fn run_standalone_server(
     stop: &AtomicBool,
     language: Option<&LanguageSelection>,
     commands: Option<&SyncSender<Command>>,
+    input_peak: &Mutex<Option<InputLevel>>,
+    input_dsp: &Mutex<DspSettings>,
     mut styles: StyleState,
+    mut dsp: DspState,
 ) {
     let port = listener
         .local_addr()
@@ -533,6 +605,7 @@ fn run_standalone_server(
 
     let mut client_count = 0;
     let mut clients_reported = Instant::now();
+    let mut last_level = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         for _ in 0..16 {
             match listener.accept() {
@@ -591,10 +664,46 @@ fn run_standalone_server(
         }
         let mut style_changed = false;
         clients.retain_mut(|client| {
-            service_client(client, language, commands, &mut styles, &mut style_changed)
+            service_client(
+                client,
+                language,
+                commands,
+                &mut styles,
+                &mut style_changed,
+                &mut dsp,
+            )
         });
         if style_changed {
             broadcast(&mut clients, &styles.snapshot());
+        }
+        let changed = dsp.flush_changes(false);
+        if changed {
+            *input_dsp.lock().unwrap() = dsp.settings();
+        }
+        clients.retain_mut(|client| {
+            let reply = std::mem::take(&mut client.dsp_reply);
+            !client.writable || (!changed && !reply)
+                || keep_socket(client.socket.send(Message::Text(dsp.snapshot(client.dsp_ack))))
+        });
+        if last_level.elapsed() >= Duration::from_millis(60) {
+            last_level = Instant::now();
+            let enabled = clients.iter().any(|client| client.input_meter);
+            let level = std::mem::replace(
+                &mut *input_peak.lock().unwrap(),
+                enabled.then(InputLevel::default),
+            );
+            if enabled {
+                let level = level.unwrap_or_default();
+                let mut message = json!({"type":"inputLevel","peak":level.peak});
+                if level.blocked_peak > 0.0 {
+                    message["blockedPeak"] = json!(level.blocked_peak);
+                }
+                let message = message.to_string();
+                clients.retain_mut(|client| {
+                    !client.input_meter
+                        || keep_socket(client.socket.send(Message::Text(message.clone())))
+                });
+            }
         }
         if clients.len() != client_count && clients_reported.elapsed() >= Duration::from_secs(1) {
             client_count = clients.len();
@@ -615,7 +724,9 @@ fn run_standalone_server(
                     language: message.language,
                 });
             }
-            Ok(Outbound::Inputs(snapshot)) => {
+            Ok(Outbound::Noise(sample)) => dsp.finish(sample),
+            Ok(Outbound::Inputs(mut snapshot)) => {
+                dsp.attach(&mut snapshot);
                 let message = snapshot.to_string();
                 clients.retain_mut(|client| {
                     !client.writable
@@ -630,6 +741,7 @@ fn run_standalone_server(
     }
 
     styles.save_pending(true);
+    dsp.flush_changes(true);
     for client in &mut clients {
         let _ = client.socket.close(None);
     }
@@ -754,7 +866,10 @@ mod tests {
                 &server_stop,
                 None,
                 None,
+                &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
 
@@ -793,7 +908,10 @@ mod tests {
                 &server_stop,
                 Some(&server_language),
                 Some(&input_tx),
+                &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
         let mut client = connect(addr);
@@ -853,7 +971,10 @@ mod tests {
                 &server_stop,
                 None,
                 Some(&command_tx),
+                &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
         let mut client = connect(addr);
@@ -917,7 +1038,10 @@ mod tests {
                 &server_stop,
                 None,
                 None,
+                &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
         let browser_source = "https://nowsub.magiconch.com";

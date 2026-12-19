@@ -122,7 +122,8 @@ impl Inputs {
     ) -> bool {
         if !source.selectable() {
             let _ = request.reply.try_send(json!({
-                "type":"inputs", "selectable":false,"devices":[],"active":null,"selection":request.selection
+                "type":"inputs", "selectable":false, "inputMeter":input.is_some(),
+                "devices":[], "active":null, "selection":request.selection
             }));
             return false;
         }
@@ -267,7 +268,8 @@ impl Inputs {
         let effect_ready = self.lock.is_some() && self.active_shared.as_ref().is_some_and(|selected| {
             self.shared.iter().any(|(id, _)| id == selected)
         });
-        json!({"type":"inputs","selectable":self.lock.is_none(),"locked":self.lock.is_some(),"effectReady":effect_ready,"devices":devices,"active":active,"error":error,"revision":self.revision})
+        json!({"type":"inputs","selectable":self.lock.is_none(),"locked":self.lock.is_some(),"effectReady":effect_ready,
+            "inputMeter":true,"devices":devices,"active":active,"error":error,"revision":self.revision})
     }
 }
 

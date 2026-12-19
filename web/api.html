@@ -35,8 +35,15 @@
       <pre><code>{"type":"set_language","lang":"ja"}
 {"type":"get_inputs"}
 {"type":"set_input","id":"default"}
+{"type":"set_input_meter","enabled":true}
+{"type":"set_input_dsp","gateDb":-36,"gainDb":6}
+{"type":"set_input_dsp","learnNoise":true}
+{"type":"set_input_dsp","denoise":false}
 {"type":"set_translation","enabled":true}
 {"type":"set_style","data":{"size":64,"textColor":"#ffffff"}}</code></pre>
+      <p>订阅输入电平后，当前连接会收到 <code>{"type":"inputLevel","peak":0.5}</code>。峰值在噪声门与频谱降噪之后、压缩与限幅之前测量，范围为 0 到 1。可选的 <code>blockedPeak</code> 表示噪声门关闭期间增益后的门前峰值，仅用于显示被拦截的活动。将 <code>enabled</code> 设为 <code>false</code> 即可停止。</p>
+      <p><code>set_input_dsp</code> 可调节噪声门限（-60 到 0 dBFS，-60 为关闭）和输入增益（-9 到 +32 dB）。<code>learnNoise</code> 为 <code>true</code> 时采集 2 秒环境噪声，成功后自动在噪声门之后开启频谱降噪。用 <code>denoise</code> 关闭或恢复降噪。状态变化通过 <code>inputDsp</code> 推送。</p>
+      <p>可附带本连接内递增的整数 <code>editId</code>，发送方通过 <code>ack</code> 确认已处理的编号。调整立即生效，<code>savePending</code> 表示等待合并保存，松开滑块时发送 <code>{"type":"set_input_dsp","flush":true}</code> 可立即保存。<code>saveFailed</code> 为真时可重试。</p>
     </section>
 
     <section aria-labelledby="obs-title">

@@ -311,8 +311,10 @@ mod windows_impl {
         let mut discontinuity = true;
         let mut last_write = 0;
         let mut last_progress = Instant::now();
+        let mut caught_up = last_progress;
 
         while !stop.load(Ordering::SeqCst) {
+            let before_read = Instant::now();
             match mapping.read_once(cursor, format) {
                 ReadResult::Retry => thread::yield_now(),
                 ReadResult::Invalid(reason) => {
@@ -320,6 +322,7 @@ mod windows_impl {
                     return true;
                 }
                 ReadResult::Reset { end, format: new } => {
+                    caught_up = before_read;
                     cursor = end;
                     format = Some(new);
                     discontinuity = true;
@@ -331,6 +334,7 @@ mod windows_impl {
                     );
                 }
                 ReadResult::Idle { end } => {
+                    caught_up = before_read;
                     if end != last_write {
                         last_write = end;
                         last_progress = Instant::now();
@@ -355,7 +359,12 @@ mod windows_impl {
                         samples,
                         sample_rate,
                         discontinuity: discontinuity || overwritten,
+                        // The writer provides a cursor, not a clock. Use the last empty read.
+                        captured_at: Some(caught_up),
                     };
+                    if next == observed_write {
+                        caught_up = before_read;
+                    }
                     discontinuity = false;
                     if tx.send(chunk).is_err() {
                         return false;

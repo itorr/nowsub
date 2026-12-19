@@ -49,6 +49,8 @@ typedef struct {
 } NowSubTranslateV1;
 
 const NowSubInputV1 *nowsub_input_v1(void);
+/* Optional. Age of the first sample of the last block in ns, or UINT64_MAX if unknown. */
+uint64_t nowsub_input_block_age_ns_v1(void *stream);
 const NowSubInputWatchV1 *nowsub_input_watch_v1(void);
 const NowSubAsrV1 *nowsub_asr_v1(void);
 const NowSubTranslateV1 *nowsub_translate_v1(void);

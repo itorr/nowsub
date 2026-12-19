@@ -35,6 +35,22 @@
 {"type":"set_input","id":"default"}
 ```
 
+`inputs` 中的 `inputMeter: true` 表示支持电平表。本机客户端可发送 `{"type":"set_input_meter","enabled":true}` 订阅单声道峰值。测量点在噪声门与频谱降噪之后、压缩与限幅之前。仅订阅连接收到 `{"type":"inputLevel","peak":0.5}`，`peak` 为最近约 60 毫秒内的最大绝对振幅，范围为 0 到 1。若噪声门在此期间拦截了输入，消息还会附带 `blockedPeak`，表示门关闭期间增益后的门前峰值（0 到 1），仅用于显示被拦截的活动。发送 `enabled: false` 或断开连接即可停止。
+
+```json
+{"type":"set_input_dsp","gateDb":-36,"gainDb":6}
+{"type":"set_input_dsp","learnNoise":true}
+{"type":"set_input_dsp","denoise":false}
+```
+
+`gateDb` 为噪声门限（-60 到 0 dBFS，-60 为关闭），`gainDb` 为输入增益（-9 到 +32 dB）。`learnNoise: true` 从增益前的单声道信号学习 2 秒环境噪声，成功后自动在噪声门之后开启频谱降噪。`denoise: false` 可取消学习或关闭降噪，保留已有频谱，发送 `denoise: true` 可恢复。设置窗口关闭后，输入处理仍然生效。
+
+`inputs` 快照和本机 `inputDsp` 推送均包含 `gateDb`、`gainDb`、`denoise`、`hasNoiseProfile`、`learning`、`learnFailed` 和 `saveFailed`。学习失败保留原频谱。桌面版将设置及频谱保存到 `nowsub.json` 的 `input-dsp` 项，原始音频与频谱均不通过 WebSocket 发送。
+
+`set_input_dsp` 可附带本连接内递增的整数 `editId`。仅发送方收到的 `inputDsp` 带有 `ack`，表示已处理到该编号。多个客户端同时操作时，快照为本轮最终值，可能与提交值不同。
+
+门限和增益立即生效，连续调整时合并保存。`savePending: true` 表示仍在等待写入。松开滑块时可发送 `{"type":"set_input_dsp","flush":true}` 立即保存当前值，无须重复设置。学习成功后立即保存频谱和降噪开关。`saveFailed: true` 表示保存失败，排除故障后可重新发送相同的值或 `flush`。
+
 可以查询或切换实时翻译。启用时按识别语种选择方向。翻译模块需由客户端或部署程序先准备。
 
 ```json

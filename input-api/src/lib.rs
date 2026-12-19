@@ -2,7 +2,7 @@ use std::{
     ffi::c_void,
     ptr, slice, str,
     sync::mpsc::{Receiver, RecvTimeoutError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const ABI: u32 = 1;
@@ -95,6 +95,7 @@ pub struct AudioChunk {
     pub samples: Vec<f32>,
     pub sample_rate: i32,
     pub discontinuity: bool,
+    pub captured_at: Option<Instant>,
 }
 
 /// 输入模块可用的工作线程接收端。借出的样本在下一次读取前有效。
@@ -133,6 +134,16 @@ impl InputStream {
             context,
             Bytes::borrowed((*stream.cast::<Self>()).name.as_bytes()),
         );
+    }
+
+    /// # Safety
+    /// Called serially on a live input stream, after a successful read.
+    pub unsafe fn block_age_ns(stream: Handle) -> u64 {
+        (*stream.cast::<Self>())
+            .last
+            .as_ref()
+            .and_then(|block| block.captured_at)
+            .map_or(u64::MAX, |start| start.elapsed().as_nanos() as u64)
     }
 
     /// # Safety
