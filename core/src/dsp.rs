@@ -29,7 +29,6 @@ const COMP_RELEASE_S: f32 = 0.120;
 
 const LIMITER_ONSET_DB: f32 = -6.0;
 const LIMITER_CEILING_DB: f32 = -0.3;
-const LIMITER_ATTACK_S: f32 = 0.0005;
 const LIMITER_RELEASE_S: f32 = 0.050;
 
 const MIN_LINEAR: f32 = 1e-6;
@@ -343,8 +342,8 @@ impl Compander {
 
         let comp_atk = coeff(COMP_ATTACK_S, sample_rate);
         let comp_rel = coeff(COMP_RELEASE_S, sample_rate);
-        let lim_atk = coeff(LIMITER_ATTACK_S, sample_rate);
         let lim_rel = coeff(LIMITER_RELEASE_S, sample_rate);
+        let ceiling = db_to_lin(LIMITER_CEILING_DB);
         let profile = self
             .settings
             .profile
@@ -399,15 +398,15 @@ impl Compander {
             let comp_gr = db_to_lin(compressor_out_db(comp_db) - comp_db);
             let compressed = gated * comp_gr;
 
-            // 4. Progressive soft-knee limiter smoothly approaching 0 dBFS.
-            self.lim_env = follow(self.lim_env, compressed.abs(), lim_atk, lim_rel);
+            // 4. Instant attack catches the first peak even after silence.
+            self.lim_env = compressed.abs().max(self.lim_env * lim_rel);
             let lim_db = lin_to_db(self.lim_env);
             let lim_gr = if lim_db > LIMITER_ONSET_DB {
                 db_to_lin(limiter_out_db(lim_db) - lim_db)
             } else {
                 1.0
             };
-            *sample = (compressed * lim_gr).clamp(-1.0, 1.0);
+            *sample = (compressed * lim_gr).clamp(-ceiling, ceiling);
         }
 
         peak.min(1.0)
@@ -592,8 +591,24 @@ mod tests {
         let mut hot = vec![0.9; 4000];
         let meter = dsp.process(&mut hot, 16000.0);
         assert_eq!(meter, 1.0);
-        assert!(peak_of(&hot) <= 1.0);
-        assert!(peak_of(&hot[2000..]) <= db_to_lin(-0.25));
+        assert!(peak_of(&hot) <= db_to_lin(LIMITER_CEILING_DB));
+    }
+
+    #[test]
+    fn limiter_catches_both_polarities_on_the_first_sample_after_silence() {
+        for gain_db in [0.0, 6.0, 12.0, 32.0] {
+            for impulse in [-1.0_f32, 1.0] {
+                let mut dsp = Compander::new(DspSettings {
+                    gain_db,
+                    ..DspSettings::default()
+                });
+                let mut samples = [0.0; 1024];
+                samples[1000] = impulse;
+                assert_eq!(dsp.process(&mut samples, 16000.0), 1.0);
+                assert!(samples[1000] * impulse > 0.7);
+                assert!(peak_of(&samples) <= db_to_lin(LIMITER_CEILING_DB));
+            }
+        }
     }
 
     #[test]
