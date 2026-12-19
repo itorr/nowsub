@@ -4,6 +4,7 @@ use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use nowsub_module_api::AudioChunk;
 
@@ -149,7 +150,11 @@ where
     let sample_rate = config.sample_rate.0 as i32;
     device.build_input_stream(
         config,
-        move |data: &[T], _| send_mono(&tx, data, channels, sample_rate, f32::from_sample),
+        move |data: &[T], info| {
+            let timestamp = info.timestamp();
+            let age = timestamp.callback.duration_since(&timestamp.capture).unwrap_or_default();
+            send_mono(&tx, data, channels, sample_rate, age, f32::from_sample);
+        },
         |error| eprintln!("[audio] stream error: {error:?}"),
         None,
     )
@@ -161,11 +166,14 @@ fn send_mono<T: Copy>(
     data: &[T],
     channels: usize,
     sample_rate: i32,
+    age: Duration,
     conv: impl Fn(T) -> f32,
 ) {
     if data.is_empty() || channels == 0 {
         return;
     }
+    let duration = Duration::from_secs_f64((data.len() / channels) as f64 / sample_rate as f64);
+    let captured_at = Instant::now().checked_sub(age.max(duration));
     let mono: Vec<f32> = data
         .chunks(channels)
         .map(|frame| {
@@ -177,6 +185,7 @@ fn send_mono<T: Copy>(
         samples: mono,
         sample_rate,
         discontinuity: false,
+        captured_at,
     });
 }
 
@@ -184,12 +193,14 @@ fn send_mono<T: Copy>(
 fn preserves_mono_and_averages_stereo_frames() {
     let (tx, rx) = channel();
     let samples = [-0.75_f32, 0.25, 0.5, 0.0];
-    send_mono(&tx, &samples, 1, 48_000, |s| s);
+    let delay = Duration::from_millis(70);
+    send_mono(&tx, &samples, 1, 48_000, delay, |s| s);
     let mono = rx.try_recv().unwrap();
     assert_eq!(mono.samples, samples);
     assert_eq!(mono.sample_rate, 48_000);
     assert!(!mono.discontinuity);
+    assert!(mono.captured_at.unwrap().elapsed() >= delay);
 
-    send_mono(&tx, &samples, 2, 48_000, |s| s);
+    send_mono(&tx, &samples, 2, 48_000, Duration::ZERO, |s| s);
     assert_eq!(rx.try_recv().unwrap().samples, [-0.25, 0.25]);
 }

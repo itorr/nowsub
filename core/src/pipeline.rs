@@ -341,16 +341,21 @@ pub fn run(
         if inputs_changed && ws.send_inputs(inputs.snapshot(&input, None)) {
             inputs_changed = false;
         }
-        let Some(stream) = input.as_ref() else {
+        let Some(stream) = input.as_mut() else {
             std::thread::sleep(input_wait);
             continue;
         };
-        match stream.recv_timeout(input_wait) {
+        if let Some(settings) = ws.try_dsp_settings() {
+            compander.set_settings(settings);
+        }
+        match stream.recv_timeout(input_wait, compander.learning_since()) {
             Ok(chunk) => {
                 let resync = chunk.discontinuity || chunk.sample_rate != input_sample_rate;
                 if resync {
-                    if let Some(sample) = compander.cancel_learning() {
-                        ws.finish_learning(sample);
+                    if input_sample_rate != 0 {
+                        if let Some(sample) = compander.cancel_learning() {
+                            ws.finish_learning(sample);
+                        }
                     }
                     if input_sample_rate == 0 || last_resync.is_none_or(|last| last.elapsed() >= Duration::from_secs(15)) {
                         log::info("input", format_args!("stream_format previous_hz={input_sample_rate} sample_rate_hz={}", chunk.sample_rate));
@@ -372,19 +377,10 @@ pub fn run(
                     vad.reset();
                     compander.reset();
                 }
-                let mut samples = if let Some(ref r) = resampler {
-                    r.resample(&chunk.samples, false)
-                } else {
-                    chunk.samples
-                };
-                if let Some(settings) = ws.try_dsp_settings() {
-                    compander.set_settings(settings);
-                }
-                // Learn the room tone before gain or a closed gate can change it.
-                if let Some(sample) = compander.learn(&samples) {
+                let (samples, peak, learned) = compander.process_chunk(chunk, resampler.as_ref());
+                if let Some(sample) = learned {
                     ws.finish_learning(sample);
                 }
-                let peak = compander.process(&mut samples, 16000.0);
                 ws.observe_input(&[peak], resync);
                 buffer.extend_from_slice(&samples);
             }

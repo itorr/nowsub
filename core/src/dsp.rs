@@ -1,6 +1,8 @@
 mod spectral;
 
+use nowsub_module_api::AudioChunk;
 use serde_json::{json, Map, Value};
+use sherpa_onnx::LinearResampler;
 use spectral::{Denoiser, Learner, Profile};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -253,6 +255,7 @@ pub(crate) struct Compander {
     gate_open: bool,
     gate_hold: u32,
     learner: Option<Learner>,
+    learning_resampler: Option<LinearResampler>,
     denoiser: Denoiser,
     comp_env: f32,
     lim_env: f32,
@@ -267,6 +270,7 @@ impl Compander {
         };
         Self {
             learner: settings.learning.map(|_| Learner::default()),
+            learning_resampler: None,
             denoiser: Denoiser::default(),
             gain_linear: db_to_lin(settings.gain_db),
             gate_env: 0.0,
@@ -287,6 +291,7 @@ impl Compander {
         if settings.valid() {
             if self.settings.learning != settings.learning {
                 self.learner = settings.learning.map(|_| Learner::default());
+                self.learning_resampler = None;
             }
             if self.settings.denoise != settings.denoise
                 || self.settings.profile != settings.profile
@@ -297,7 +302,46 @@ impl Compander {
         }
     }
 
-    pub(crate) fn learn(&mut self, raw: &[f32]) -> Option<NoiseSample> {
+    pub fn learning_since(&self) -> Option<Instant> {
+        self.learner.as_ref()?;
+        self.settings.learning
+    }
+
+    pub fn process_chunk(
+        &mut self,
+        chunk: AudioChunk,
+        resampler: Option<&LinearResampler>,
+    ) -> (Vec<f32>, f32, Option<NoiseSample>) {
+        // Learning only sees fresh input. Recognition still receives every queued block.
+        let learned = self.learn_chunk(&chunk);
+        let mut samples = if let Some(r) = resampler {
+            r.resample(&chunk.samples, false)
+        } else {
+            chunk.samples
+        };
+        let peak = self.process(&mut samples, 16000.0);
+        (samples, peak, learned)
+    }
+
+    fn learn_chunk(&mut self, chunk: &AudioChunk) -> Option<NoiseSample> {
+        if chunk.captured_at? < self.learning_since()? {
+            return None;
+        }
+        if chunk.sample_rate == 16000 {
+            return self.learn(&chunk.samples);
+        }
+        // Recognition's resampler can still contain speech from before the request.
+        if self.learning_resampler.is_none() {
+            self.learning_resampler = LinearResampler::create(chunk.sample_rate, 16000);
+        }
+        let samples = self
+            .learning_resampler
+            .as_ref()?
+            .resample(&chunk.samples, false);
+        self.learn(&samples)
+    }
+
+    fn learn(&mut self, raw: &[f32]) -> Option<NoiseSample> {
         let learner = self.learner.as_mut()?;
         if raw.iter().any(|&s| learner.push(s)) {
             return Some(NoiseSample {
@@ -534,6 +578,60 @@ mod tests {
         std::fs::remove_file(file)?;
         std::fs::remove_file(root.join(".nowsub-lock"))?;
         std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn delayed_recognition_keeps_queued_speech_out_of_the_noise_profile() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let block = |samples, time| AudioChunk {
+            samples,
+            sample_rate: 16000,
+            discontinuity: false,
+            captured_at: Some(time),
+        };
+        // Model a stalled recognizer. No reads until the whole recording has queued.
+        tx.send(block(
+            vec![0.2; 16000],
+            Instant::now() - Duration::from_secs(1),
+        ))
+        .unwrap();
+        let mut state = DspState::default();
+        state.apply(&json!({"learnNoise":true}));
+        let room = vec![0.005; 32000];
+        tx.send(block(room.clone(), Instant::now())).unwrap();
+        let mut dsp = Compander::new(state.settings());
+        let mut expected = Compander::new(state.settings());
+        let (speech, _, learned) = dsp.process_chunk(rx.recv().unwrap(), None);
+        assert!(learned.is_none());
+        assert_eq!(speech.len(), 16000);
+        assert!(peak_of(&speech) > 0.1);
+        let (quiet, _, learned) = dsp.process_chunk(rx.recv().unwrap(), None);
+        assert_eq!(quiet.len(), 32000);
+        assert_eq!(
+            learned.unwrap().profile,
+            expected.learn(&room).unwrap().profile
+        );
+    }
+
+    #[test]
+    fn learning_does_not_inherit_speech_from_the_recognition_resampler() {
+        let mut state = DspState::default();
+        state.apply(&json!({"learnNoise":true}));
+        let mut dsp = Compander::new(state.settings());
+        let resampler = LinearResampler::create(48000, 16000).unwrap();
+        let block = |samples, captured_at| AudioChunk {
+            samples,
+            sample_rate: 48000,
+            discontinuity: false,
+            captured_at,
+        };
+        let old = block(vec![0.5; 4800], None);
+        let (speech, _, learned) = dsp.process_chunk(old, Some(&resampler));
+        assert!(learned.is_none());
+        assert!(peak_of(&speech) > 0.1);
+        let silence = block(vec![0.0; 97000], Some(Instant::now()));
+        let (_, _, learned) = dsp.process_chunk(silence, Some(&resampler));
+        assert!(learned.unwrap().profile.is_none());
     }
 
     #[test]

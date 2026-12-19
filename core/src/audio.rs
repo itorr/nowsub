@@ -9,17 +9,19 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::RecvTimeoutError,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct InputModule {
     _library: Library,
     api: *const InputApi,
+    block_age: Option<unsafe extern "C" fn(Handle) -> u64>,
 }
 
 pub struct AudioStream<'a> {
     module: &'a InputModule,
     raw: Handle,
+    empty_at: Option<Instant>,
     pub name: String,
     pub selector: String,
 }
@@ -58,7 +60,17 @@ impl InputModule {
 
     pub fn load_named(args: &Args, name: &str) -> Result<Self> {
         let (_library, api) = unsafe { modules::load(args, name, "in", b"nowsub_input_v1\0") }?;
-        Ok(Self { _library, api })
+        let block_age = unsafe {
+            _library
+                .get::<unsafe extern "C" fn(Handle) -> u64>(b"nowsub_input_block_age_ns_v1\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
+        Ok(Self {
+            _library,
+            api,
+            block_age,
+        })
     }
 
     pub fn watch(&self) -> Option<InputWatch<'_>> {
@@ -124,6 +136,7 @@ impl InputModule {
         Ok(AudioStream {
             module: self,
             raw,
+            empty_at: None,
             name: String::from_utf8_lossy(&name).into_owned(),
             selector: selector.into(),
         })
@@ -131,12 +144,25 @@ impl InputModule {
 }
 
 impl AudioStream<'_> {
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<AudioChunk, RecvTimeoutError> {
+    pub fn recv_timeout(
+        &mut self,
+        timeout: Duration,
+        learning: Option<Instant>,
+    ) -> Result<AudioChunk, RecvTimeoutError> {
+        // Older modules lack capture times. Process backlog normally until a read finds it empty.
+        let timeout = if self.module.block_age.is_none() && learning > self.empty_at {
+            Duration::ZERO
+        } else {
+            timeout
+        };
         let mut block = MaybeUninit::<Block>::uninit();
         match unsafe {
             ((*self.module.api).read)(self.raw, timeout.as_millis() as u32, block.as_mut_ptr())
         } {
-            0 => Err(RecvTimeoutError::Timeout),
+            0 => {
+                self.empty_at = Some(Instant::now());
+                Err(RecvTimeoutError::Timeout)
+            }
             1 => {
                 let block = unsafe { block.assume_init() };
                 if block.samples.is_null()
@@ -146,12 +172,21 @@ impl AudioStream<'_> {
                 {
                     return Err(RecvTimeoutError::Disconnected);
                 }
+                let captured_at = match self.module.block_age {
+                    Some(age) if learning.is_some() => {
+                        let now = Instant::now();
+                        let nanos = unsafe { age(self.raw) };
+                        now.checked_sub(Duration::from_nanos(nanos))
+                    }
+                    _ => self.empty_at,
+                };
                 let samples =
                     unsafe { slice::from_raw_parts(block.samples, block.frames) }.to_vec();
                 Ok(AudioChunk {
                     samples,
                     sample_rate: block.sample_rate,
                     discontinuity: block.discontinuity != 0,
+                    captured_at,
                 })
             }
             _ => Err(RecvTimeoutError::Disconnected),

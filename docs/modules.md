@@ -12,6 +12,8 @@
 
 输入模块接收 UTF-8 配置。可用 `--input 名称 --input-config '配置'` 指定。`read` 返回 `1` 表示数据可用，`0` 表示超时，`-1` 表示断开。输入源格式或连续性变化时设置 `discontinuity`。
 
+可选入口 `nowsub_input_block_age_ns_v1` 在成功读取后返回当前块首个样本距今的纳秒数，未知时返回 `UINT64_MAX`。学习噪声时，核心只采纳请求之后的音频。未提供该入口的模块仍按原接口读取，直到队列为空后再开始学习。排队中的音频仍用于识别。
+
 `aud-io.in.nowsub` 提供 Windows 上的 Aud-IO 共享音源。可选发现接口 `nowsub_input_watch_v1` 在列表变化时通知核心，列表仍由原有 `list` 接口读取。结束订阅后，模块须停止使用回调和调用方传入的上下文。
 
 识别模块的初始化 JSON 包含 `language`、`threads`、`model`、`tokens`、`use_itn` 和 `debug`。输出 JSON 包含 `text`、可选的 `lang`、`emotion`、`event`，以及布尔值 `ends_sentence`。模块按自身能力使用配置字段。
