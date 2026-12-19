@@ -15,40 +15,51 @@ use url::Url;
 use nowsub_state::log;
 
 #[derive(Default)]
-pub struct PendingDsp(std::collections::BTreeMap<&'static str, (u64, Value)>);
+pub struct PendingDsp {
+    edits: std::collections::BTreeMap<&'static str, (u64, Value)>,
+    awaiting_save: Option<u64>,
+}
 
 impl PendingDsp {
     pub fn remember(&mut self, command: &Value) {
         // Only replay persistent controls, never a one-shot noise capture.
         for key in ["gateDb", "gainDb", "denoise"] {
             if let Some(value) = command.get(key) {
-                self.0.insert(key, (command["editId"].as_u64().unwrap_or_default(), value.clone()));
+                let id = command["editId"].as_u64().unwrap_or_default();
+                self.edits.insert(key, (id, value.clone()));
             }
         }
     }
 
     pub fn acknowledge(&mut self, message: &Value) {
-        let Some(ack) = message["ack"].as_u64() else { return };
-        let unsaved = message["savePending"] == true || message["saveFailed"] == true;
-        self.0.retain(|key, (id, value)| {
-            *id > ack || (unsaved && message[*key] == *value)
-        });
+        let Some(ack) = message["ack"].as_u64() else {
+            return;
+        };
+        self.awaiting_save = (message["savePending"] == true).then_some(ack);
+        let unsaved = self.awaiting_save.is_some() || message["saveFailed"] == true;
+        self.edits.retain(|key, (id, value)| *id > ack || (unsaved && message[*key] == *value));
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.edits.is_empty()
     }
 
     pub fn changes(&self) -> Map<String, Value> {
-        self.0.iter().map(|(key, (_, value))| ((*key).into(), value.clone())).collect()
+        self.edits.iter().map(|(key, (_, value))| ((*key).into(), value.clone())).collect()
     }
 
     fn replay(&self) -> Option<Value> {
-        let latest = self.0.values().map(|(id, _)| *id).max()?;
-        let mut message = self.changes();
-        message.insert("type".into(), json!("set_input_dsp"));
-        message.insert("editId".into(), json!(latest));
-        Some(Value::Object(message))
+        let latest = self.edits.values().map(|(id, _)| *id).max()?;
+        let mut message = json!({"type":"set_input_dsp","editId":latest});
+        for (key, (id, value)) in &self.edits {
+            if self.awaiting_save.is_some_and(|ack| *id <= ack) {
+                // An accepted edit may have been superseded while disconnected.
+                message["flush"] = json!(true);
+            } else {
+                message[*key] = value.clone();
+            }
+        }
+        Some(message)
     }
 }
 
@@ -202,6 +213,18 @@ fn remember(
         }
         _ => {}
     }
+}
+
+#[test]
+fn reconnect_checks_accepted_edits_and_replays_only_newer_controls() {
+    let mut pending = PendingDsp::default();
+    pending.remember(&json!({"editId":1, "gainDb":7}));
+    pending.acknowledge(&json!({"ack":1, "gainDb":7, "savePending":true}));
+    pending.remember(&json!({"editId":2, "gateDb":-26}));
+    let reconnect = pending.replay().unwrap();
+    assert_eq!(reconnect, json!({"type":"set_input_dsp","editId":2,"gateDb":-26,"flush":true}));
+    pending.acknowledge(&json!({"ack":2, "gainDb":8, "gateDb":-26}));
+    assert!(pending.is_empty());
 }
 
 #[test]

@@ -164,12 +164,13 @@ impl DspState {
             self.value.learning = Some(Instant::now());
             self.learn_failed = false;
         }
-        let retry = self.save_failed
-            && (patch["gainDb"].is_number()
-                || patch["gateDb"].is_number()
-                || patch["denoise"].is_boolean());
-        self.save_now |= patch["flush"] == true || retry;
+        self.save_now |= patch["flush"] == true;
         if self.value == before {
+            let retry = self.save_failed
+                && (patch["gainDb"].is_number()
+                    || patch["gateDb"].is_number()
+                    || patch["denoise"].is_boolean());
+            self.save_now |= retry;
             return retry;
         }
         if self.value.gate_db != before.gate_db {
