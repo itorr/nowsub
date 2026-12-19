@@ -22,6 +22,7 @@ pub struct AudioStream<'a> {
     module: &'a InputModule,
     raw: Handle,
     empty_at: Option<Instant>,
+    live_at: Option<Instant>,
     pub name: String,
     pub selector: String,
 }
@@ -137,6 +138,7 @@ impl InputModule {
             module: self,
             raw,
             empty_at: None,
+            live_at: None,
             name: String::from_utf8_lossy(&name).into_owned(),
             selector: selector.into(),
         })
@@ -178,7 +180,9 @@ impl AudioStream<'_> {
                         let nanos = unsafe { age(self.raw) };
                         now.checked_sub(Duration::from_nanos(nanos))
                     }
-                    _ => self.empty_at,
+                    // A callback may already have been recording when the queue was empty.
+                    None => std::mem::replace(&mut self.live_at, self.empty_at),
+                    Some(_) => None,
                 };
                 let samples =
                     unsafe { slice::from_raw_parts(block.samples, block.frames) }.to_vec();
