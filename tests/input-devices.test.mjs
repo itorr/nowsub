@@ -64,6 +64,21 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   assert.equal(learn.title, 'inputLearn');
   assert.equal(node('#input-gain-value').textContent, '+6 dB');
 
+  const knob = node('.gain-knob');
+  knob.getBoundingClientRect = () => ({ left: 728, width: 28 });
+  globalThis.innerWidth = 860;
+  t.after(() => { delete globalThis.innerWidth; });
+  gate.dispatchEvent(new Event('keydown'));
+  gain.dispatchEvent(new Event('pointerenter'));
+  assert.equal(gate.dataset.keyboard, undefined);
+  assert.equal(knob.style.getPropertyValue('--gain-room'), '112px');
+  globalThis.innerWidth = 778;
+  window.dispatchEvent(new Event('resize'));
+  assert.equal(knob.style.getPropertyValue('--gain-room'), '30px');
+  gain.dispatchEvent(new Event('keydown'));
+  gate.dispatchEvent(new Event('pointerenter'));
+  assert.equal(gain.dataset.keyboard, undefined);
+
   assert.equal(node('.input-popup').style.left, '40%');
   assert.equal(gate.getAttribute('aria-valuetext'), '-36 dB');
   assert.equal(gain.getAttribute('aria-valuetext'), '+6 dB');

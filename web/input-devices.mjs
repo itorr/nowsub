@@ -129,6 +129,10 @@ export function mountInputDevices(row, t, call) {
       });
     }
     control.addEventListener('keydown', () => { control.dataset.keyboard = ''; });
+    control.addEventListener('pointerenter', () => {
+      const other = control === gain ? gate : gain;
+      delete other.dataset.keyboard;
+    });
     for (const type of ['pointerdown', 'blur']) {
       control.addEventListener(type, () => { delete control.dataset.keyboard; });
     }
@@ -152,6 +156,15 @@ export function mountInputDevices(row, t, call) {
 
   wireControl(gate, 'gateDb', renderGate);
   wireControl(gain, 'gainDb', renderGain);
+
+  function measureGainRoom() {
+    const { left, width } = knob.getBoundingClientRect();
+    knob.style.setProperty('--gain-room', `${innerWidth - left - width / 2 - 6}px`);
+  }
+  gain.addEventListener('pointerenter', measureGainRoom);
+  gain.addEventListener('focus', measureGainRoom);
+  window.addEventListener('resize', measureGainRoom);
+
   gain.addEventListener('pointerdown', event => {
     if (event.button !== 0 || gain.disabled || drag) return;
     event.preventDefault();

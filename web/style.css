@@ -438,14 +438,22 @@ legend { padding: 0; color: var(--muted); font-size: 12px; }
   pointer-events: none;
 }
 .input-activity input:not(:hover, :active, [data-keyboard]) + .input-popup,
+.input-activity:has(input[data-keyboard]) input:not([data-keyboard], :active) + .input-popup,
 .input-activity input:disabled + .input-popup { display: none; }
 .input-meter-track .input-popup { transform: translateX(-50%); }
-.gain-knob .input-popup { right: -6px; }
-#input-dsp-status { right: calc(100% + 12px); }
+.gain-knob .input-popup { right: 50%; transform: translateX(min(50%, var(--gain-room, 30px))); }
+#input-dsp-status { grid-column: 1 / 2; justify-self: center; }
+/* Keep the status centered over Learn when the gate thumb approaches it. */
+.input-activity:has(#input-gate:enabled:is(:hover, :active, [data-keyboard])) #input-dsp-status {
+  bottom: calc(100% + 33px);
+}
 #input-dsp-status, #input-gate-value { color: var(--gold); }
 #input-gain-value { color: var(--mint); }
 @media (max-width: 700px) {
   .input-activity { gap: 4px; }
+  .input-activity:has(#input-gain:enabled:is(:hover, :active, [data-keyboard])) #input-dsp-status {
+    bottom: calc(100% + 33px);
+  }
 }
 #input-level {
   grid-area: 1 / 1;
