@@ -40,6 +40,7 @@ export function mountInputDevices(row, t, call) {
   let visible = true;
   let metering = false;
   let meterSupported = false;
+  let upstream = false;
   let effectReady = false;
   let locked = false;
   let placeholder = 'readingDevices';
@@ -167,7 +168,7 @@ export function mountInputDevices(row, t, call) {
   renderLearn();
 
   function syncMeter() {
-    const shouldMeter = visible && Boolean(active) && meterSupported && (!locked || effectReady);
+    const shouldMeter = visible && (upstream || Boolean(active)) && meterSupported && (!locked || effectReady);
     if (metering === shouldMeter) return;
     metering = shouldMeter;
     if (!metering) showLevel(0);
@@ -312,7 +313,8 @@ export function mountInputDevices(row, t, call) {
       locked = item.locked === true;
       meterSupported = !item.offline && item.inputMeter === true;
       effectReady = item.effectReady === true;
-      devices = item.selectable === false && !locked ? [] : next;
+      upstream = item.selectable === false && !locked;
+      devices = upstream ? [] : next;
       const previous = active?.id;
       active = devices.find(entry => entry.id === item.active)
         ?? devices.find(entry => entry.name != null && !entry.id.startsWith('loopback:') && entry.name === item.active);

@@ -158,4 +158,16 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   assert.equal(gate.disabled, true);
   assert.equal(gain.disabled, true);
   assert.equal(learn.disabled, true);
+
+  // Shared PCM has no selectable device. A saved gate must still be adjustable.
+  inputs.update({ ...snapshot, devices: [], active: null, selectable: false, gateDb: -20 });
+  assert.deepEqual(calls.pop(), ['setInputMeter', true]);
+  assert.equal(node('#input-device').disabled, true);
+  assert.equal(gain.disabled, false);
+  assert.equal(learn.disabled, false);
+  gate.value = '-60';
+  gate.dispatchEvent(new Event('input'));
+  expectEdit({ gateDb: -60 });
+  inputs.updateLevel(0.025);
+  assert.equal(node('#input-db').textContent, '-32 dB');
 });

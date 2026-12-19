@@ -597,13 +597,12 @@ export function mountSettings(host) {
             return row;
           }));
         }
-        inputRow.hidden = Boolean(item.hostInput);
         syncInputMeterVisibility();
         for (const button of effectFiles) button.disabled = !item.hostEffects?.[button.dataset.effectFile];
         welcomeFxAvailable = Boolean(item.hostEffects?.fx);
         renderWelcome();
         hostEffects.querySelector('p').hidden = effectFiles.every(button => !button.disabled);
-        if (!item.hostInput && !item.demo && !readInputs) {
+        if (!item.demo && !readInputs) {
           readInputs = true;
           void call('getInputs');
         }

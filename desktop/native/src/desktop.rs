@@ -659,9 +659,7 @@ impl App {
                     Err(error) => {
                         log::error("service", "startup_failed");
                         self.status(&error.to_string());
-                        if !self.host_input {
-                            self.publish(json!({"type":"inputs","offline":true}));
-                        }
+                        self.publish(json!({"type":"inputs","offline":true}));
                     }
                 }
             }
@@ -707,7 +705,7 @@ impl App {
                     }
                 }
             }
-            Notice::Frame(message) => match message["type"].as_str() {
+            Notice::Frame(mut message) => match message["type"].as_str() {
                 Some("caption")
                     if message["channel"]
                         .as_str()
@@ -724,6 +722,9 @@ impl App {
                 }
                 Some("inputs") => {
                     self.snapshot.remove("inputDsp");
+                    if self.host_input {
+                        message["selectable"] = json!(false);
+                    }
                     self.handle_welcome_input(&message);
                     if let Some(error) = message["error"].as_str() {
                         self.status(error);
@@ -834,15 +835,13 @@ impl App {
                 }
             }
             "getInputs" => {
-                if !self.host_input {
-                    self.command(json!({"type":"get_inputs"}));
-                }
+                self.command(json!({"type":"get_inputs"}));
             }
-            "setInputMeter" if mode == 1 && !self.host_input && !self.demo => {
+            "setInputMeter" if mode == 1 && !self.demo => {
                 let enabled = argument.as_bool().context(self.text("invalidInput"))?;
                 self.command(json!({"type":"set_input_meter","enabled":enabled}));
             }
-            "setInputDsp" if mode == 1 && !self.host_input && !self.demo => {
+            "setInputDsp" if mode == 1 && !self.demo => {
                 let mut command =
                     serde_json::Map::from_iter([("type".into(), json!("set_input_dsp"))]);
                 if let Some(gate) = argument.get("gateDb") {
@@ -1504,9 +1503,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         app.restore_translation();
         if local {
             app.start_core();
-            if !host_input {
-                app.command(json!({"type":"get_inputs"}));
-            }
+            app.command(json!({"type":"get_inputs"}));
         } else {
             app.connect();
         }
@@ -1718,7 +1715,7 @@ unsafe extern "C" fn ns_editing(app: *mut c_void, settings: bool, hover: bool) {
     if previous.unwrap_or(false) != settings {
         log::info("desktop", format_args!("settings_visible={settings}"));
         // 关闭设置时 WebView 已释放，无法再由页面取消订阅。
-        if !settings && !app.host_input && !app.demo {
+        if !settings && !app.demo {
             app.command(json!({"type":"set_input_meter","enabled":false}));
         }
     }

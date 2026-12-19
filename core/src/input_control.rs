@@ -122,7 +122,8 @@ impl Inputs {
     ) -> bool {
         if !source.selectable() {
             let _ = request.reply.try_send(json!({
-                "type":"inputs", "selectable":false,"devices":[],"active":null,"selection":request.selection
+                "type":"inputs", "selectable":false, "inputMeter":input.is_some(),
+                "devices":[], "active":null, "selection":request.selection
             }));
             return false;
         }
