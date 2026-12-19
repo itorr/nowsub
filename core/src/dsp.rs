@@ -1,8 +1,8 @@
 mod spectral;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use spectral::{Denoiser, Learner, Profile};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -92,9 +92,27 @@ pub(crate) struct NoiseSample {
 pub(crate) struct DspState {
     value: DspSettings,
     path: Option<PathBuf>,
+    dirty: Map<String, Value>,
     changed: bool,
     learn_failed: bool,
     save_failed: bool,
+}
+
+// Other instances may have learned a profile since this service started.
+pub fn save_changes(path: &Path, changes: &Map<String, Value>) -> std::io::Result<()> {
+    nowsub_state::edit(path, |data| {
+        let saved = data.entry(STATE_KEY).or_insert_with(|| json!({}));
+        if !saved.is_object() {
+            *saved = json!({});
+        }
+        if changes.iter().all(|(key, value)| saved[key] == *value) {
+            return false;
+        }
+        for (key, value) in changes {
+            saved[key] = value.clone();
+        }
+        true
+    })
 }
 
 impl DspState {
@@ -145,6 +163,18 @@ impl DspState {
         if self.value == before {
             return false;
         }
+        if self.value.gate_db != before.gate_db {
+            self.dirty
+                .insert("gateDb".into(), json!(self.value.gate_db));
+        }
+        if self.value.gain_db != before.gain_db {
+            self.dirty
+                .insert("gainDb".into(), json!(self.value.gain_db));
+        }
+        if self.value.denoise != before.denoise {
+            self.dirty
+                .insert("denoise".into(), json!(self.value.denoise));
+        }
         self.learn_failed = false;
         self.changed = true;
         true
@@ -157,6 +187,8 @@ impl DspState {
         self.value.learning = None;
         self.learn_failed = sample.profile.is_none();
         if let Some(profile) = sample.profile {
+            self.dirty.insert("noiseProfile".into(), json!(profile));
+            self.dirty.insert("denoise".into(), json!(true));
             self.value.profile = Some(Arc::new(profile));
             self.value.denoise = true;
         }
@@ -193,13 +225,14 @@ impl DspState {
         if !std::mem::take(&mut self.changed) {
             return false;
         }
-        // The desktop can terminate the service immediately after an acknowledgment.
-        if let Some(path) = &self.path {
-            let saved = json!({
-                "gateDb": self.value.gate_db, "gainDb": self.value.gain_db,
-                "denoise": self.value.denoise, "noiseProfile": self.value.profile.as_deref(),
-            });
-            self.save_failed = nowsub_state::set(path, STATE_KEY, saved).is_err();
+        if !self.dirty.is_empty() {
+            self.save_failed = self
+                .path
+                .as_ref()
+                .is_some_and(|path| save_changes(path, &self.dirty).is_err());
+            if !self.save_failed {
+                self.dirty.clear();
+            }
         }
         true
     }
@@ -434,9 +467,12 @@ mod tests {
         let reload = || DspState::at_path(Some(root.clone()));
         nowsub_state::set(&root, STATE_KEY, json!({"gainDb": -24, "gateDb": -30}))?;
         let mut state = reload();
+        let mut second = reload();
         assert_eq!(state.value.gain_db, GAIN_MIN_DB);
         assert!(!state.apply(&json!({"gainDb": -10, "gateDb": -61, "denoise":true})));
         assert!(state.apply(&json!({"learnNoise": true})));
+        assert!(state.flush_changes());
+        assert_eq!(nowsub_state::get(&root, STATE_KEY).unwrap()["gainDb"], -24);
         let mut audio = Compander::new(state.settings());
         // The learning tap still sees background noise below the closed gate.
         let mut quiet = vec![0.005; 16000];
@@ -445,17 +481,23 @@ mod tests {
         assert_eq!(peak_of(&quiet), 0.0);
         state.finish(audio.learn(&vec![0.005; 16000]).unwrap());
         assert!(state.value.denoise);
-        assert!(state.apply(&json!({"gainDb":32})));
         assert!(state.flush_changes());
+        // A second instance loaded before learning must only replace its own edits.
+        assert!(second.apply(&json!({"gainDb":32})));
+        assert!(second.flush_changes());
         let mut saved = reload();
-        assert_eq!(saved.value, state.value);
+        assert_eq!(saved.value.gain_db, 32.0);
+        assert_eq!(saved.value.gate_db, -30.0);
+        assert_eq!(saved.value.profile, state.value.profile);
+        assert!(saved.value.denoise);
         assert!(!saved.snapshot().contains("power"));
         assert!(saved.apply(&json!({"denoise":false})));
         saved.flush_changes();
         let mut restored = reload();
         assert!(!restored.value.denoise);
         assert!(restored.apply(&json!({"denoise":true})));
-        assert_eq!(restored.value, state.value);
+        assert!(restored.value.denoise);
+        assert_eq!(restored.value.profile, state.value.profile);
         std::fs::remove_file(root.join("nowsub.json"))?;
         std::fs::remove_file(root.join(".nowsub-lock"))?;
         std::fs::remove_dir(root)

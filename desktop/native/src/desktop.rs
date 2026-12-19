@@ -1539,16 +1539,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     app.service.shutdown();
     // A fast quit can overtake the last slider event in the connection queue.
     if !app.pending_dsp.is_empty() {
-        if let Err(error) = nowsub_state::edit(&app.paths.state, |data| {
-            let saved = data
-                .entry(nowsub_core::dsp::STATE_KEY)
-                .or_insert_with(|| json!({}));
-            let Some(settings) = saved.as_object_mut() else {
-                return false;
-            };
-            settings.extend(app.pending_dsp);
-            true
-        }) {
+        if let Err(error) = nowsub_core::dsp::save_changes(&app.paths.state, &app.pending_dsp) {
             log::error(
                 "config",
                 format_args!("input_dsp_shutdown_save_failed {error}"),
