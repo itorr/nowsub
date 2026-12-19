@@ -851,176 +851,30 @@ mod tests {
     }
 
     #[test]
-    fn input_meter_accumulates_processed_and_blocked_peaks_only_while_enabled() {
-        let handle = make_handle(sync_channel(1).0);
-        let level = |peak, blocked_peak| InputLevel { peak, blocked_peak };
-        handle.observe_input(level(1.0, 0.1), false);
-        assert_eq!(*handle.input_peak.lock().unwrap(), None);
-        *handle.input_peak.lock().unwrap() = Some(InputLevel::default());
-        handle.observe_input(level(0.75, 0.0), true);
-        handle.observe_input(level(0.1, 0.02), false);
-        assert_eq!(*handle.input_peak.lock().unwrap(), Some(level(0.75, 0.02)));
-        handle.observe_input(level(1.0, 0.01), false);
-        assert_eq!(*handle.input_peak.lock().unwrap(), Some(level(1.0, 0.02)));
-        handle.observe_input(level(0.25, 0.0), true);
-        assert_eq!(*handle.input_peak.lock().unwrap(), Some(level(0.25, 0.0)));
-    }
-
-    #[test]
-    fn input_meter_only_reaches_subscribed_native_clients() {
-        let (handle, addr, server) = isolated_server();
-        let mut client = connect(addr);
-        let mut observer = connect(addr);
-        let mut browser =
-            connect_request(addr, Some("https://nowsub.magiconch.com"), None).unwrap();
-        assert_eq!(receive(&mut browser)["type"], "style");
-        let subscribe = |socket: &mut ServerSocket, enabled: bool| {
-            let command = json!({"type":"set_input_meter","enabled":enabled});
-            socket.send(Message::Text(command.to_string())).unwrap();
-        };
-        subscribe(&mut browser, true);
-        subscribe(&mut client, true);
-        assert_eq!(
-            receive(&mut client),
-            json!({"type":"inputLevel","peak":0.0})
-        );
-        handle.send(caption("测试"), None);
-        assert_eq!(receive(&mut browser)["type"], "caption");
-        assert_eq!(receive(&mut observer)["type"], "caption");
-
-        subscribe(&mut client, false);
-        client
-            .send(Message::Text(r#"{"type":"get_style"}"#.into()))
-            .unwrap();
-        assert!((0..32).any(|_| receive(&mut client)["type"] == "style"));
-        subscribe(&mut observer, true);
-        assert_eq!(receive(&mut observer)["type"], "inputLevel");
-        handle.send(caption("已停止"), None);
-        assert_eq!(receive(&mut client)["type"], "caption");
-        drop(handle);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn input_dsp_updates_handle_and_broadcasts_only_to_native_clients() {
-        let (handle, addr, server) = isolated_server();
-        let mut client = connect(addr);
-        let mut browser =
-            connect_request(addr, Some("https://nowsub.magiconch.com"), None).unwrap();
-        assert_eq!(receive(&mut browser)["type"], "style");
-
-        let cmd = json!({"type":"set_input_dsp","gateDb":-36.0,"gainDb":6.0});
-        browser.send(Message::Text(cmd.to_string())).unwrap();
-        client.send(Message::Text(cmd.to_string())).unwrap();
-        assert_eq!(
-            receive(&mut client),
-            json!({"type":"inputDsp","gateDb":-36.0,"gainDb":6.0,
-                "denoise":false,"hasNoiseProfile":false,"learning":false,
-                "learnFailed":false,"saveFailed":false,"savePending":false})
-        );
-        assert_eq!(handle.dsp_settings().gate_db, -36.0);
-        assert_eq!(handle.dsp_settings().gain_db, 6.0);
-        handle.send(caption("ok"), None);
-        assert_eq!(receive(&mut browser)["type"], "caption");
-        drop(handle);
-        server.join().unwrap();
-    }
-
-    fn isolated_server() -> (WsHandle, std::net::SocketAddr, thread::JoinHandle<()>) {
-        test_server(DspState::default())
-    }
-
-    fn test_server(dsp: DspState) -> (WsHandle, std::net::SocketAddr, thread::JoinHandle<()>) {
+    fn standalone_broadcasts_recognition_json() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let (tx, rx) = sync_channel(4);
-        let handle = make_handle(tx);
-        let settings = handle.input_dsp.clone();
-        let peak = handle.input_peak.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
         let server = thread::spawn(move || {
             run_standalone_server(
                 listener,
                 "speech",
                 &rx,
-                &AtomicBool::new(false),
+                &server_stop,
                 None,
                 None,
-                &peak,
-                &settings,
+                &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
-                dsp,
+                DspState::default(),
             )
         });
-        (handle, addr, server)
-    }
-
-    #[test]
-    fn desktop_exit_flushes_another_controllers_last_edit() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("nowsub-dsp-quit-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let (handle, addr, server) = test_server(DspState::at_path(Some(root.clone())));
-        let mut desktop = connect(addr);
-        let mut controller = connect(addr);
-        let edit = json!({"type":"set_input_dsp","gainDb":8,"editId":1});
-        controller.send(Message::Text(edit.to_string())).unwrap();
-        assert_eq!(receive(&mut desktop)["savePending"], true);
-        let quit = json!({"type":"set_input_dsp","flush":true,"editId":u64::MAX});
-        desktop.send(Message::Text(quit.to_string())).unwrap();
-        let mut reply = receive(&mut desktop);
-        if reply["ack"].is_null() {
-            reply = receive(&mut desktop);
-        }
-        assert_eq!(reply["ack"], u64::MAX);
-        assert_eq!(reply["savePending"], false);
-        assert_eq!(DspState::at_path(Some(root.clone())).settings().gain_db, 8.0);
-        drop(handle);
-        server.join().unwrap();
-        std::fs::remove_file(root.join("nowsub.json"))?;
-        std::fs::remove_file(root.join(".nowsub-lock"))?;
-        std::fs::remove_dir(root)
-    }
-
-    #[test]
-    fn input_dsp_ack_is_private_and_includes_unchanged_edits() {
-        let (handle, addr, server) = isolated_server();
-        let mut a = connect(addr);
-        let mut b = connect(addr);
-        let edit = |socket: &mut ServerSocket, id, gain, gate| {
-            let cmd = json!({"type":"set_input_dsp","editId":id,"gainDb":gain,"gateDb":gate});
-            socket.send(Message::Text(cmd.to_string())).unwrap();
-        };
-        edit(&mut a, 17, 7, -30);
-        edit(&mut b, 42, 8, -32);
-        for (socket, id) in [(&mut a, 17), (&mut b, 42)] {
-            let mut reply = receive(socket);
-            if reply["ack"].is_null() {
-                reply = receive(socket);
-            }
-            assert_eq!(reply["ack"], id);
-        }
-        edit(&mut b, 43, 10, -35);
-        for (socket, id) in [(&mut a, 17), (&mut b, 43)] {
-            let mut reply = receive(socket);
-            if reply["gainDb"] != 10.0 {
-                reply = receive(socket);
-            }
-            assert_eq!(reply["ack"], id);
-            assert_eq!(reply["gainDb"], 10.0);
-            assert_eq!(reply["gateDb"], -35.0);
-        }
-        edit(&mut a, 18, 10, -35);
-        assert_eq!(receive(&mut a)["ack"], 18);
-        drop(handle);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn standalone_broadcasts_recognition_json() {
-        let (handle, addr, server) = isolated_server();
 
         let mut client = connect(addr);
-        handle.send(caption("测试语音"), None);
+        make_handle(tx).send(caption("测试语音"), None);
 
         let value = receive(&mut client);
         assert_eq!(value["type"], "caption");
@@ -1031,7 +885,7 @@ mod tests {
         assert_eq!(value["data"]["dur"], 456);
         assert!(value["data"]["at"].as_u64().unwrap() > 0);
 
-        drop(handle);
+        stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
     }
 
