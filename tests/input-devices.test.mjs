@@ -2,40 +2,149 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mountInputDevices } from '../web/input-devices.mjs';
 
-test('input test follows the active device and ignores levels after stopping', t => {
+test('input meter follows visibility, overlays a gate and controls gain and noise learning', t => {
   globalThis.document = new EventTarget();
   globalThis.window = new EventTarget();
   t.after(() => { delete globalThis.document; delete globalThis.window; });
   const nodes = new Map();
   function node(key) {
-    if (!nodes.has(key)) nodes.set(key, Object.assign(new EventTarget(), {
-      querySelector: node, closest: node, dataset: {}, matches: () => false,
-      setAttribute() {}, removeAttribute() {},
-    }));
+    if (!nodes.has(key)) {
+      const attrs = new Map();
+      const styles = new Map();
+      nodes.set(key, Object.assign(new EventTarget(), {
+        querySelector: node, closest: node, dataset: {}, matches: () => false,
+        style: { setProperty: (name, val) => styles.set(name, val), getPropertyValue: name => styles.get(name) ?? '' },
+        setAttribute: (name, val) => attrs.set(name, val), getAttribute: name => attrs.get(name),
+        removeAttribute: name => attrs.delete(name),
+      }));
+    }
     return nodes.get(key);
   }
-  const calls = [];
-  const inputs = mountInputDevices(node('row'), key => key, (...args) => calls.push(args));
-  const button = node('#test-input');
   const level = node('#input-level');
   level.min = -60;
-  const snapshot = { inputMeter: true, active: 'default', devices: [{ id: 'default' }, { id: 'mic' }] };
+  const gate = node('#input-gate');
+  gate.min = '-60';
+  gate.max = '0';
+  gate.value = '-60';
+  const gain = node('#input-gain');
+  gain.min = '-9';
+  gain.max = '32';
+  gain.value = '0';
+  const learn = node('#input-learn');
+
+  const calls = [];
+  const inputs = mountInputDevices(node('row'), key => key, (...args) => calls.push(args));
+  const snapshot = {
+    inputMeter: true,
+    active: 'default',
+    gateDb: -36,
+    gainDb: 6,
+    denoise: false,
+    hasNoiseProfile: false,
+    learning: false,
+    devices: [{ id: 'default' }, { id: 'mic' }],
+  };
+
   inputs.update(snapshot);
-  assert.equal(button.disabled, false);
-  button.dispatchEvent(new Event('click'));
   assert.deepEqual(calls.pop(), ['setInputMeter', true]);
+  assert.equal(gate.disabled, false);
+  assert.equal(gain.disabled, false);
+  assert.equal(gate.value, '-36');
+  assert.equal(gain.value, '6');
+  assert.equal(learn.disabled, false);
+  assert.equal(learn.title, 'inputLearn');
+  assert.equal(node('#input-gain-value').textContent, '+6 dB');
+
+  assert.equal(node('.input-popup').style.left, '40%');
+  assert.equal(gate.getAttribute('aria-valuetext'), '-36 dB');
+  assert.equal(gain.getAttribute('aria-valuetext'), '+6 dB');
+  // The service already gated and denoised the signal.
   inputs.updateLevel(0.1);
   assert.equal(level.value, -20);
-  inputs.updateLevel(0);
-  assert.equal(level.value, -60);
-  inputs.updateLevel(1);
-  assert.equal(level.value, 0);
+  assert.equal(node('#input-db').textContent, '-20 dB');
+  inputs.updateLevel(0.01);
+  assert.equal(Math.round(level.value), -40);
+  assert.equal(node('#input-db').textContent, '-40 dB');
 
+  // Adjusting gate and gain sends setInputDsp immediately.
+  gate.value = '-30';
+  gate.dispatchEvent(new Event('input'));
+  assert.deepEqual(calls.pop(), ['setInputDsp', { gateDb: -30 }]);
+  assert.equal(node('.input-popup').style.left, '50%');
+  assert.equal(node('#input-db').textContent, '-40 dB');
+  inputs.updateLevel(0);
+  assert.equal(node('#input-db').textContent, '−∞ dB');
+  gain.value = '32';
+  gain.dispatchEvent(new Event('input'));
+  assert.deepEqual(calls.pop(), ['setInputDsp', { gainDb: 32 }]);
+  assert.equal(node('.gain-knob').style.getPropertyValue('--gain-arc'), '270deg');
+  inputs.updateDsp({ ...snapshot, gateDb: -30 });
+  assert.equal(gain.value, '32', 'older gate acknowledgment must not overwrite a gain edit');
+  inputs.updateDsp({ ...snapshot, gateDb: -30, gainDb: 32 });
+  inputs.updateDsp({ ...snapshot, gainDb: -9 });
+  assert.equal(node('.gain-knob').style.getPropertyValue('--gain-arc'), '0deg');
+
+  gain.focus = () => {};
+  gain.setPointerCapture = id => assert.equal(id, 1);
+  const move = (type, clientY) => gain.dispatchEvent(Object.assign(new Event(type), {
+    pointerId: 1, button: 0, clientY,
+  }));
+  gain.dispatchEvent(new Event('keydown'));
+  assert.equal(gain.dataset.keyboard, '');
+  move('pointerdown', 100);
+  assert.equal(gain.dataset.keyboard, undefined);
+  move('pointermove', 70);
+  assert.deepEqual(calls.pop(), ['setInputDsp', { gainDb: 1 }]);
+  move('pointercancel', 70);
+  move('pointermove', 50);
+  assert.equal(gain.value, '1');
+  inputs.updateDsp({ ...snapshot, gainDb: 1 });
+
+  learn.dispatchEvent(new Event('click'));
+  assert.deepEqual(calls.pop(), ['setInputDsp', { learnNoise: true }]);
+  inputs.updateDsp({ ...snapshot, learning: true });
+  assert.equal(learn.getAttribute('aria-busy'), 'true');
+  assert.equal(node('#input-dsp-status').textContent, 'inputSampling');
+  learn.dispatchEvent(new Event('click'));
+  assert.equal(calls.length, 0);
+  learn.dispatchEvent(new Event('contextmenu'));
+  assert.deepEqual(calls.pop(), ['setInputDsp', { denoise: false }]);
+  inputs.updateDsp(snapshot);
+  learn.dispatchEvent(new Event('contextmenu'));
+  assert.equal(calls.length, 0, 'cannot enable denoising without a profile');
+  inputs.updateDsp({ ...snapshot, hasNoiseProfile: true, denoise: true });
+  assert.equal(learn.getAttribute('aria-pressed'), 'true');
+  assert.equal(node('#input-dsp-status').hidden, true);
+  assert.equal(learn.dispatchEvent(new Event('contextmenu', { cancelable: true })), false);
+  assert.deepEqual(calls.pop(), ['setInputDsp', { denoise: false }]);
+  inputs.updateDsp({ ...snapshot, hasNoiseProfile: true });
+  assert.equal(learn.title, 'inputDenoiseOff');
+  assert.equal(learn.getAttribute('aria-pressed'), 'false');
+  assert.equal(learn.getAttribute('aria-busy'), 'false');
+  learn.dispatchEvent(new Event('contextmenu'));
+  assert.deepEqual(calls.pop(), ['setInputDsp', { denoise: true }]);
+  inputs.updateDsp({ ...snapshot, learnFailed: true });
+  assert.equal(node('#input-dsp-status').textContent, 'inputRetry');
+  inputs.updateDsp({ ...snapshot, saveFailed: true });
+  assert.equal(node('#input-dsp-status').textContent, 'inputUnsaved');
+
+  // Switching devices resets the bar while staying subscribed.
   inputs.update({ ...snapshot, active: 'mic' });
+  assert.equal(level.value, -60);
+  assert.equal(calls.filter(([method]) => method === 'setInputMeter').length, 0);
+
+  // Leaving the general tab pauses metering; returning resumes it.
+  inputs.setVisible(false);
   assert.deepEqual(calls.pop(), ['setInputMeter', false]);
   inputs.updateLevel(1);
   assert.equal(level.value, -60);
-  assert.equal(button.textContent, 'testInput');
+  inputs.setVisible(true);
+  assert.deepEqual(calls.pop(), ['setInputMeter', true]);
+
+  // Going offline stops metering and disables DSP controls.
   inputs.update({ offline: true });
-  assert.equal(button.disabled, true);
+  assert.deepEqual(calls.pop(), ['setInputMeter', false]);
+  assert.equal(gate.disabled, true);
+  assert.equal(gain.disabled, true);
+  assert.equal(learn.disabled, true);
 });

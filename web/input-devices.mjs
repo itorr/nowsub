@@ -25,33 +25,148 @@ export function mountInputDevices(row, t, call) {
   const options = menu.querySelector('.input-device-options');
   const lockedInput = row.querySelector('.input-device-locked');
   const lockedDetail = lockedInput.querySelector('small');
-  const test = row.querySelector('#test-input');
   const level = row.querySelector('#input-level');
   const db = row.querySelector('#input-db');
+  const gate = row.querySelector('#input-gate');
+  const gateValue = row.querySelector('#input-gate-value');
+  const gain = row.querySelector('#input-gain');
+  const knob = row.querySelector('.gain-knob');
+  const gainValue = row.querySelector('#input-gain-value');
+  const learn = row.querySelector('#input-learn');
+  const status = row.querySelector('#input-dsp-status');
   const isOpen = () => menu.matches(':popover-open');
   let devices = [];
   let active;
-  let testing = false;
+  let visible = true;
+  let metering = false;
+  let meterSupported = false;
+  let effectReady = false;
   let locked = false;
   let placeholder = 'readingDevices';
+  let dsp = {};
+  let drag;
+  const pending = {};
 
   function showLevel(peak) {
     const decibels = Number.isFinite(peak) && peak > 0 ? 20 * Math.log10(Math.min(peak, 1)) : -Infinity;
-    level.value = Math.max(level.min, decibels);
-    db.textContent = testing ? `${Number.isFinite(decibels) ? Math.round(decibels) : '−∞'} dBFS` : '—';
-    level.setAttribute('aria-valuetext', db.textContent);
+    level.value = metering ? Math.max(level.min, decibels) : Number(level.min);
+    const numberText = Number.isFinite(decibels) ? Math.round(decibels) : '−∞';
+    db.textContent = metering ? `${numberText} dB` : '—';
+    level.setAttribute('aria-valuetext', metering ? `${numberText} dBFS` : '—');
   }
 
-  function setTesting(enabled) {
-    if (testing === enabled) return;
-    testing = enabled;
-    test.dataset.i18n = testing ? 'stopInputTest' : 'testInput';
-    test.textContent = t(test.dataset.i18n, testing ? '停止测试' : '测试输入');
-    showLevel(0);
-    void call('setInputMeter', enabled);
+  function renderGate() {
+    gateValue.textContent = gate.value === gate.min ? t('inputGateOff', '关') : `${gate.value} dB`;
+    gate.setAttribute('aria-valuetext', gateValue.textContent);
+    gateValue.closest('.input-popup').style.left = `${100 * (gate.value - gate.min) / (gate.max - gate.min)}%`;
   }
 
-  test.addEventListener('click', () => setTesting(!testing));
+  function renderGain() {
+    const value = Number(gain.value);
+    const arc = 270 * (value - gain.min) / (gain.max - gain.min);
+    knob.style.setProperty('--gain-arc', `${arc}deg`);
+    gainValue.textContent = `${value > 0 ? '+' : ''}${value} dB`;
+    gain.setAttribute('aria-valuetext', gainValue.textContent);
+  }
+
+  function renderLearn() {
+    learn.disabled = !metering || typeof dsp.denoise !== 'boolean';
+    learn.setAttribute('aria-pressed', String(Boolean(dsp.denoise)));
+    learn.setAttribute('aria-busy', String(Boolean(dsp.learning)));
+    const hint = dsp.learning ? t('inputLearning', '正在学习，请保持安静。右键取消。')
+      : dsp.denoise ? t('inputDenoiseOn', '降噪已开启。右键关闭，点击重新学习。')
+      : dsp.hasNoiseProfile ? t('inputDenoiseOff', '降噪已关闭。右键开启，点击重新学习。')
+      : t('inputLearn', '点击学习 2 秒环境噪声，请勿说话。右键关闭降噪。');
+    const error = dsp.saveFailed ? t('inputSaveFailed', '无法保存输入设置。')
+      : dsp.learnFailed ? t('inputLearnFailed', '未采集到有效噪声，请重试。') : '';
+    learn.title = error ? `${error} ${hint}` : hint;
+    learn.setAttribute('aria-label', learn.title);
+    status.textContent = dsp.saveFailed ? t('inputUnsaved', '保存失败')
+      : dsp.learning ? t('inputSampling', '学习中…') : dsp.learnFailed ? t('inputRetry', '请重试') : '';
+    status.title = error || hint;
+    status.hidden = !status.textContent;
+  }
+
+  learn.addEventListener('click', () => {
+    if (!learn.disabled && !dsp.learning) void call('setInputDsp', { learnNoise: true });
+  });
+  learn.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    if (!learn.disabled && (dsp.learning || dsp.hasNoiseProfile)) {
+      void call('setInputDsp', { denoise: !dsp.learning && !dsp.denoise });
+    }
+  });
+
+  function applyDsp(item) {
+    dsp = item;
+    for (const [key, control] of [['gateDb', gate], ['gainDb', gain]]) {
+      if (!Number.isFinite(item[key])) continue;
+      // Ignore earlier echoes while the slider or wheel has a newer local value.
+      if (key in pending && item[key] !== pending[key]) continue;
+      delete pending[key];
+      control.value = String(item[key]);
+    }
+    renderGate();
+    renderGain();
+    renderLearn();
+  }
+
+  function wireControl(control, key, render) {
+    control.addEventListener('keydown', () => { control.dataset.keyboard = ''; });
+    for (const type of ['pointerdown', 'blur']) {
+      control.addEventListener(type, () => { delete control.dataset.keyboard; });
+    }
+    control.addEventListener('input', () => {
+      if (control.disabled) return;
+      const value = Number(control.value);
+      if (!Number.isFinite(value) || pending[key] === value) return;
+      render();
+      pending[key] = value;
+      void call('setInputDsp', { [key]: value });
+    });
+    control.addEventListener('wheel', event => {
+      if (event.ctrlKey || event.deltaY === 0 || control.disabled) return;
+      event.preventDefault();
+      const previous = control.value;
+      if (event.deltaY < 0) control.stepUp();
+      else control.stepDown();
+      if (control.value !== previous) control.dispatchEvent(new Event('input', { bubbles: true }));
+    }, { passive: false });
+  }
+
+  wireControl(gate, 'gateDb', renderGate);
+  wireControl(gain, 'gainDb', renderGain);
+  gain.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || gain.disabled || drag) return;
+    event.preventDefault();
+    gain.focus({ preventScroll: true });
+    gain.setPointerCapture(event.pointerId);
+    drag = { id: event.pointerId, y: event.clientY, value: Number(gain.value) };
+  });
+  gain.addEventListener('pointermove', event => {
+    if (!drag || drag.id !== event.pointerId) return;
+    const before = gain.value;
+    gain.value = String(drag.value + Math.round((drag.y - event.clientY) / 3));
+    if (before !== gain.value) gain.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    gain.addEventListener(type, event => {
+      if (drag?.id === event.pointerId) drag = undefined;
+    });
+  }
+
+  renderGate();
+  renderGain();
+  renderLearn();
+
+  function syncMeter() {
+    const shouldMeter = visible && Boolean(active) && meterSupported && (!locked || effectReady);
+    if (metering === shouldMeter) return;
+    metering = shouldMeter;
+    if (!metering) showLevel(0);
+    renderLearn();
+    void call('setInputMeter', metering);
+  }
 
   function labels(entry) {
     if (entry?.name == null) return [t('systemDefault', '系统默认'), ''];
@@ -141,7 +256,7 @@ export function mountInputDevices(row, t, call) {
     renderOptions();
     const anchor = trigger.getBoundingClientRect();
     const inset = 8;
-    const width = Math.min(anchor.width, Math.max(0, innerWidth - inset * 2));
+    const width = Math.min(Math.max(anchor.width, 260), Math.max(0, innerWidth - inset * 2));
     menu.style.width = `${width}px`;
     menu.style.left = `${Math.max(inset, Math.min(anchor.left, innerWidth - width - inset))}px`;
     menu.style.maxHeight = `${Math.max(0, innerHeight - inset * 2)}px`;
@@ -165,7 +280,7 @@ export function mountInputDevices(row, t, call) {
     close();
     trigger.focus();
     if (selected !== active?.id) {
-      setTesting(false);
+      showLevel(0);
       void call('setInput', selected);
     }
   }
@@ -178,18 +293,31 @@ export function mountInputDevices(row, t, call) {
   });
 
   return {
-    stopTest() { setTesting(false); },
-    updateLevel(peak) { if (testing) showLevel(peak); },
+    setVisible(next) {
+      visible = Boolean(next);
+      syncMeter();
+    },
+    updateLevel(peak) { if (metering) showLevel(peak); },
+    updateDsp(item) { applyDsp(item); },
     update(item) {
       const next = Array.isArray(item.devices) ? item.devices.filter(entry => typeof entry?.id === 'string') : [];
       if (item.error && !next.length && devices.length) return;
       locked = item.locked === true;
+      meterSupported = !item.offline && item.inputMeter === true;
+      effectReady = item.effectReady === true;
       devices = item.selectable === false && !locked ? [] : next;
       const previous = active?.id;
       active = devices.find(entry => entry.id === item.active)
         ?? devices.find(entry => entry.name != null && !entry.id.startsWith('loopback:') && entry.name === item.active);
-      test.disabled = !active || item.inputMeter !== true || (locked && !item.effectReady);
-      if (test.disabled || previous !== active?.id) setTesting(false);
+      if (previous !== active?.id) showLevel(0);
+      gate.disabled = !meterSupported || !Number.isFinite(item.gateDb);
+      gain.disabled = !meterSupported || !Number.isFinite(item.gainDb);
+      if (item.offline) {
+        delete pending.gateDb;
+        delete pending.gainDb;
+      }
+      applyDsp(item);
+      syncMeter();
       trigger.disabled = locked || !devices.length;
       placeholder = item.offline ? 'inputOffline'
         : item.error ? 'deviceError'
@@ -200,6 +328,8 @@ export function mountInputDevices(row, t, call) {
     },
     updateNames() {
       renderTrigger();
+      renderGate();
+      renderLearn();
       if (isOpen()) renderOptions();
     }
   };

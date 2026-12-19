@@ -4,6 +4,7 @@ mod audio;
 mod caption_style;
 mod cli;
 mod control;
+pub mod dsp;
 pub mod segmentation;
 mod input_control;
 mod modules;

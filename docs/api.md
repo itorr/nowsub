@@ -35,7 +35,17 @@
 {"type":"set_input","id":"default"}
 ```
 
-`inputs` 中的 `inputMeter: true` 表示支持电平测试。本机客户端可发送 `{"type":"set_input_meter","enabled":true}` 订阅当前输入的单声道峰值。仅订阅连接收到 `{"type":"inputLevel","peak":0.5}`，`peak` 为最近约 60 毫秒内的最大绝对振幅，范围为 0 到 1。发送 `enabled: false` 或断开连接即可停止。
+`inputs` 中的 `inputMeter: true` 表示支持电平表。本机客户端可发送 `{"type":"set_input_meter","enabled":true}` 订阅单声道峰值。测量点在噪声门与频谱降噪之后、压缩与限幅之前。仅订阅连接收到 `{"type":"inputLevel","peak":0.5}`，`peak` 为最近约 60 毫秒内的最大绝对振幅，范围为 0 到 1。发送 `enabled: false` 或断开连接即可停止。
+
+```json
+{"type":"set_input_dsp","gateDb":-36,"gainDb":6}
+{"type":"set_input_dsp","learnNoise":true}
+{"type":"set_input_dsp","denoise":false}
+```
+
+`gateDb` 为噪声门限（-60 到 0 dBFS，-60 为关闭），`gainDb` 为输入增益（-9 到 +32 dB）。`learnNoise: true` 从增益前的单声道信号学习 2 秒环境噪声，成功后自动在噪声门之后开启频谱降噪。`denoise: false` 可取消学习或关闭降噪，保留已有频谱，发送 `denoise: true` 可恢复。设置窗口关闭后，输入处理仍然生效。
+
+`inputs` 快照和本机 `inputDsp` 推送均包含 `gateDb`、`gainDb`、`denoise`、`hasNoiseProfile`、`learning`、`learnFailed` 和 `saveFailed`。学习失败保留原频谱。桌面版将设置及频谱保存到 `nowsub.json` 的 `input-dsp` 项，原始音频与频谱均不通过 WebSocket 发送。
 
 可以查询或切换实时翻译。启用时按识别语种选择方向。翻译模块需由客户端或部署程序先准备。
 

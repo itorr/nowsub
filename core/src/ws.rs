@@ -18,6 +18,7 @@ use tungstenite::{Error, Message, WebSocket};
 use crate::caption_style::{StyleState, MAX_STYLE_MESSAGE};
 use crate::cli::LIVE_LANGUAGES;
 use crate::control::{self, Command, TranslationRequest};
+use crate::dsp::{DspSettings, DspState, NoiseSample};
 use crate::input_control::Request as InputRequest;
 
 const QUEUE_CAP: usize = 128;
@@ -81,6 +82,7 @@ struct QueuedCaption {
 enum Outbound {
     Caption(QueuedCaption),
     Inputs(serde_json::Value),
+    Noise(NoiseSample),
 }
 
 /// 丢弃 final 的限流计数：避免连续丢弃时逐条刷屏，按时间窗汇总成一行。
@@ -95,9 +97,26 @@ pub struct WsHandle {
     tx: SyncSender<Outbound>,
     warn: Arc<Mutex<DropWarn>>,
     input_peak: Arc<Mutex<Option<f32>>>,
+    input_dsp: Arc<Mutex<DspSettings>>,
 }
 
 impl WsHandle {
+    pub fn dsp_settings(&self) -> DspSettings {
+        self.input_dsp.lock().unwrap().clone()
+    }
+
+    pub fn try_dsp_settings(&self) -> Option<DspSettings> {
+        self.input_dsp
+            .try_lock()
+            .ok()
+            .map(|settings| settings.clone())
+    }
+
+    pub fn finish_learning(&self, sample: NoiseSample) {
+        // A full queue expires the learning request without replacing the old profile.
+        let _ = self.tx.try_send(Outbound::Noise(sample));
+    }
+
     pub fn observe_input(&self, samples: &[f32], reset: bool) {
         // 没有客户端测试时跳过采样；电平显示不能阻塞识别。
         let Ok(mut meter) = self.input_peak.try_lock() else {
@@ -188,6 +207,7 @@ fn make_handle(tx: SyncSender<Outbound>) -> WsHandle {
     WsHandle {
         tx,
         input_peak: Arc::default(),
+        input_dsp: Arc::default(),
         warn: Arc::new(Mutex::new(DropWarn {
             last: Instant::now(),
             count: 0,
@@ -224,8 +244,11 @@ pub fn serve(
     nowsub_state::log::info("api", format_args!("listening port={}", address.port()));
     eprintln!("NowSub API: ws://{address}/v1/captions");
     let (tx, rx) = sync_channel(QUEUE_CAP);
+    let dsp = DspState::load();
     let handle = make_handle(tx);
+    *handle.input_dsp.lock().unwrap() = dsp.settings();
     let input_peak = handle.input_peak.clone();
+    let input_dsp = handle.input_dsp.clone();
     thread::Builder::new()
         .name("ws-standalone".into())
         .spawn(move || {
@@ -237,7 +260,9 @@ pub fn serve(
                 language.as_deref(),
                 commands.as_ref(),
                 &input_peak,
+                &input_dsp,
                 StyleState::load(),
+                dsp,
             )
         })?;
     Ok((handle, address.port()))
@@ -352,6 +377,7 @@ fn service_client(
     commands: Option<&SyncSender<Command>>,
     styles: &mut StyleState,
     style_changed: &mut bool,
+    dsp: &mut DspState,
 ) -> bool {
     let Client {
         socket,
@@ -362,19 +388,20 @@ fn service_client(
     } = client;
     while let Some(reply) = pending.front() {
         match reply.try_recv() {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
                 pending.pop_front();
-                if snapshot["type"] == "inputs"
-                    && !accept_inputs(input_revision, &snapshot, true)
-                {
-                    if snapshot["selection"].is_string() {
-                        let reply = json!({"type":"inputSelection","selection":snapshot["selection"],
-                            "active":snapshot["active"],"error":snapshot["error"]});
-                        if !keep_socket(socket.write(Message::Text(reply.to_string()))) {
-                            return false;
+                if snapshot["type"] == "inputs" {
+                    if !accept_inputs(input_revision, &snapshot, true) {
+                        if snapshot["selection"].is_string() {
+                            let reply = json!({"type":"inputSelection","selection":snapshot["selection"],
+                                "active":snapshot["active"],"error":snapshot["error"]});
+                            if !keep_socket(socket.write(Message::Text(reply.to_string()))) {
+                                return false;
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    dsp.attach(&mut snapshot);
                 }
                 if !keep_socket(socket.write(Message::Text(snapshot.to_string()))) {
                     return false;
@@ -413,6 +440,14 @@ fn service_client(
                 }
                 if message["type"] == "set_input_meter" {
                     *input_meter = message["enabled"] == true;
+                    continue;
+                }
+                if message["type"] == "set_input_dsp" {
+                    if !dsp.apply(&message)
+                        && !keep_socket(socket.write(Message::Text(dsp.snapshot())))
+                    {
+                        return false;
+                    }
                     continue;
                 }
                 if language.is_some() || commands.is_some() {
@@ -542,7 +577,9 @@ fn run_standalone_server(
     language: Option<&LanguageSelection>,
     commands: Option<&SyncSender<Command>>,
     input_peak: &Mutex<Option<f32>>,
+    input_dsp: &Mutex<DspSettings>,
     mut styles: StyleState,
+    mut dsp: DspState,
 ) {
     let port = listener
         .local_addr()
@@ -619,10 +656,24 @@ fn run_standalone_server(
         }
         let mut style_changed = false;
         clients.retain_mut(|client| {
-            service_client(client, language, commands, &mut styles, &mut style_changed)
+            service_client(
+                client,
+                language,
+                commands,
+                &mut styles,
+                &mut style_changed,
+                &mut dsp,
+            )
         });
         if style_changed {
             broadcast(&mut clients, &styles.snapshot());
+        }
+        if dsp.flush_changes() {
+            *input_dsp.lock().unwrap() = dsp.settings();
+            let message = dsp.snapshot();
+            clients.retain_mut(|client| {
+                !client.writable || keep_socket(client.socket.send(Message::Text(message.clone())))
+            });
         }
         if last_level.elapsed() >= Duration::from_millis(60) {
             last_level = Instant::now();
@@ -656,7 +707,9 @@ fn run_standalone_server(
                     language: message.language,
                 });
             }
-            Ok(Outbound::Inputs(snapshot)) => {
+            Ok(Outbound::Noise(sample)) => dsp.finish(sample),
+            Ok(Outbound::Inputs(mut snapshot)) => {
+                dsp.attach(&mut snapshot);
                 let message = snapshot.to_string();
                 clients.retain_mut(|client| {
                     !client.writable
@@ -671,6 +724,7 @@ fn run_standalone_server(
     }
 
     styles.save_pending(true);
+    dsp.flush_changes();
     for client in &mut clients {
         let _ = client.socket.close(None);
     }
@@ -831,6 +885,32 @@ mod tests {
     }
 
     #[test]
+    fn input_dsp_updates_handle_and_broadcasts_only_to_native_clients() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, port) = serve("speech".into(), stop.clone(), None, None, 0).unwrap();
+        let addr = ([127, 0, 0, 1], port).into();
+        let mut client = connect(addr);
+        let mut browser =
+            connect_request(addr, Some("https://nowsub.magiconch.com"), None).unwrap();
+        assert_eq!(receive(&mut browser)["type"], "style");
+
+        let cmd = json!({"type":"set_input_dsp","gateDb":-36.0,"gainDb":6.0});
+        browser.send(Message::Text(cmd.to_string())).unwrap();
+        client.send(Message::Text(cmd.to_string())).unwrap();
+        assert_eq!(
+            receive(&mut client),
+            json!({"type":"inputDsp","gateDb":-36.0,"gainDb":6.0,
+                "denoise":false,"hasNoiseProfile":false,"learning":false,
+                "learnFailed":false,"saveFailed":false})
+        );
+        assert_eq!(handle.dsp_settings().gate_db, -36.0);
+        assert_eq!(handle.dsp_settings().gain_db, 6.0);
+        handle.send(caption("ok"), None);
+        assert_eq!(receive(&mut browser)["type"], "caption");
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
     fn standalone_broadcasts_recognition_json() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -847,7 +927,9 @@ mod tests {
                 None,
                 None,
                 &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
 
@@ -887,7 +969,9 @@ mod tests {
                 Some(&server_language),
                 Some(&input_tx),
                 &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
         let mut client = connect(addr);
@@ -948,7 +1032,9 @@ mod tests {
                 None,
                 Some(&command_tx),
                 &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
         let mut client = connect(addr);
@@ -1013,7 +1099,9 @@ mod tests {
                 None,
                 None,
                 &Mutex::default(),
+                &Mutex::default(),
                 StyleState::default(),
+                DspState::default(),
             )
         });
         let browser_source = "https://nowsub.magiconch.com";

@@ -25,6 +25,7 @@ pub fn start(
         let mut desired = [json!({"type":"set_language","lang":language}), Value::Null];
         let mut selected_input = None;
         let mut audcore_input = None;
+        let mut input_dsp = Map::new();
         let mut style = Map::new();
         let mut list_inputs = false;
         let mut connection_failed = false;
@@ -47,6 +48,11 @@ pub fn start(
                     .chain(list_inputs.then(|| json!({"type":"get_inputs"})))
                     .chain(selected_input.iter().cloned())
                     .chain(audcore_input.iter().cloned())
+                    .chain((!input_dsp.is_empty()).then(|| {
+                        let mut message = input_dsp.clone();
+                        message.insert("type".into(), json!("set_input_dsp"));
+                        Value::Object(message)
+                    }))
                     .chain((!style.is_empty()).then(|| json!({"type":"set_style","data":style})));
                 if initial
                     .into_iter()
@@ -60,6 +66,7 @@ pub fn start(
                                 &mut desired,
                                 &mut selected_input,
                                 &mut audcore_input,
+                                &mut input_dsp,
                                 &mut style,
                                 &mut list_inputs,
                             );
@@ -71,6 +78,9 @@ pub fn start(
                             Ok(Message::Text(text)) if text.len() <= 65536 => {
                                 if let Ok(value) = serde_json::from_str(&text) {
                                     let value: Value = value;
+                                    if value["type"] == "inputDsp" {
+                                        input_dsp.retain(|key, pending| value[key] != *pending);
+                                    }
                                     if value["type"] == "inputs" {
                                         if value["locked"] == true {
                                             saw_audcore = true;
@@ -110,6 +120,7 @@ pub fn start(
                     &mut desired,
                     &mut selected_input,
                     &mut audcore_input,
+                    &mut input_dsp,
                     &mut style,
                     &mut list_inputs,
                 );
@@ -120,6 +131,7 @@ pub fn start(
                     &mut desired,
                     &mut selected_input,
                     &mut audcore_input,
+                    &mut input_dsp,
                     &mut style,
                     &mut list_inputs,
                 );
@@ -133,6 +145,7 @@ fn remember(
     desired: &mut [Value; 2],
     input: &mut Option<Value>,
     audcore: &mut Option<Value>,
+    input_dsp: &mut Map<String, Value>,
     style: &mut Map<String, Value>,
     list: &mut bool,
 ) {
@@ -144,6 +157,14 @@ fn remember(
                 *audcore = Some(item.clone());
             } else if item["type"] == "set_input" && audcore.is_none() {
                 *input = Some(item.clone());
+            }
+        }
+        Some("set_input_dsp") => {
+            // Never replay a one-shot noise capture after a reconnect.
+            for key in ["gateDb", "gainDb", "denoise"] {
+                if let Some(value) = item.get(key) {
+                    input_dsp.insert(key.into(), value.clone());
+                }
             }
         }
         Some("get_inputs") => *list = true,

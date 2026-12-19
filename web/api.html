@@ -36,9 +36,13 @@
 {"type":"get_inputs"}
 {"type":"set_input","id":"default"}
 {"type":"set_input_meter","enabled":true}
+{"type":"set_input_dsp","gateDb":-36,"gainDb":6}
+{"type":"set_input_dsp","learnNoise":true}
+{"type":"set_input_dsp","denoise":false}
 {"type":"set_translation","enabled":true}
 {"type":"set_style","data":{"size":64,"textColor":"#ffffff"}}</code></pre>
-      <p>订阅输入电平后，当前连接会收到 <code>{"type":"inputLevel","peak":0.5}</code>。峰值范围为 0 到 1。将 <code>enabled</code> 设为 <code>false</code> 即可停止。</p>
+      <p>订阅输入电平后，当前连接会收到 <code>{"type":"inputLevel","peak":0.5}</code>。峰值在噪声门与频谱降噪之后、压缩与限幅之前测量，范围为 0 到 1。将 <code>enabled</code> 设为 <code>false</code> 即可停止。</p>
+      <p><code>set_input_dsp</code> 可调节噪声门限（-60 到 0 dBFS，-60 为关闭）和输入增益（-9 到 +32 dB）。<code>learnNoise</code> 为 <code>true</code> 时采集 2 秒环境噪声，成功后自动在噪声门之后开启频谱降噪。用 <code>denoise</code> 关闭或恢复降噪。状态变化通过 <code>inputDsp</code> 推送。</p>
     </section>
 
     <section aria-labelledby="obs-title">

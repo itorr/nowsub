@@ -93,20 +93,41 @@
         <section class="recognition" id="page-general" aria-label="语音识别" data-i18n-label="recognition">
           <div id="input-row" class="setting-row setting-pair">
             <span id="input-device-label" data-i18n="voiceInput">人声输入</span>
-            <button type="button" id="input-device" aria-labelledby="input-device-label input-device-name input-device-detail" aria-expanded="false" aria-controls="input-device-menu" disabled>
-              <span class="input-device-text"><span id="input-device-name" data-i18n="readingDevices">读取设备中…</span><small id="input-device-detail" hidden></small></span>
-            </button>
-            <div class="input-device-locked" hidden>
-              <span class="input-device-text"><span data-i18n="effectInput">效果器输入</span><small></small></span>
-              <span class="input-device-motion" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-            </div>
-            <div id="input-device-menu" class="settings-popover input-device-menu" popover>
-              <div class="input-device-options" role="radiogroup" aria-labelledby="input-device-label"></div>
-            </div>
-            <div class="input-test">
-              <button type="button" id="test-input" aria-controls="input-level" data-i18n="testInput" disabled>测试输入</button>
-              <meter id="input-level" min="-60" max="0" value="-60" data-i18n-label="inputLevel" aria-label="输入电平"></meter>
-              <span id="input-db" aria-hidden="true">—</span>
+            <div class="input-controls">
+              <div class="input-select">
+                <button type="button" id="input-device" aria-labelledby="input-device-label input-device-name input-device-detail" aria-expanded="false" aria-controls="input-device-menu" disabled>
+                  <span class="input-device-text"><span id="input-device-name" data-i18n="readingDevices">读取设备中…</span><small id="input-device-detail" hidden></small></span>
+                </button>
+                <div class="input-device-locked" hidden>
+                  <span class="input-device-text"><span data-i18n="effectInput">效果器输入</span><small></small></span>
+                  <span class="input-device-motion" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                </div>
+                <div id="input-device-menu" class="settings-popover input-device-menu" popover>
+                  <div class="input-device-options" role="radiogroup" aria-labelledby="input-device-label"></div>
+                </div>
+              </div>
+              <div class="input-activity">
+                <button type="button" id="input-learn" aria-pressed="false" disabled>
+                  <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 20V9C12 6.79086 13.79086 5 16 5H19C20.10457 5 21 5.89543 21 7V15C21 16.10457 20.10457 17 19 17H16C15.35971 17 14.64029 17.35971 14 18L12 20ZM12 20V9C12 6.79086 10.20914 5 8 5H5C3.89543 5 3 5.89543 3 7V15C3 16.10457 3.89543 17 5 17H8C8.64029 17 9.35971 17.35971 10 18L12 20Z"/>
+                  </svg>
+                </button>
+                <span id="input-dsp-status" class="input-popup" role="status" hidden></span>
+                <div class="input-meter-track">
+                  <meter id="input-level" min="-60" max="0" value="-60" data-i18n-label="inputLevel" aria-label="输入电平"></meter>
+                  <input id="input-gate" type="range" min="-60" max="0" step="1" value="-60" data-i18n-label="inputGate" aria-label="噪声门限" disabled>
+                  <div class="input-popup" aria-hidden="true">
+                    <span data-i18n="inputGateShort">门限</span> <output id="input-gate-value" for="input-gate"></output>
+                  </div>
+                </div>
+                <span id="input-db" aria-hidden="true">—</span>
+                <div class="gain-knob">
+                  <input id="input-gain" type="range" min="-9" max="32" step="1" value="0" data-i18n-label="inputGain" aria-label="输入增益" disabled>
+                  <div class="input-popup" aria-hidden="true">
+                    <span data-i18n="inputGain">输入增益</span> <output id="input-gain-value" for="input-gain"></output>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
           <div class="setting-row setting-pair" id="languages" role="group" aria-labelledby="language-label">

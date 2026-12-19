@@ -16,6 +16,7 @@ use std::{
     thread,
 };
 use url::Url;
+use nowsub_core::dsp::{GAIN_MAX_DB, GAIN_MIN_DB, GATE_MAX_DB, GATE_MIN_DB};
 use nowsub_core::segmentation::{Segmentation, STATE_KEY as SEGMENTATION_KEY};
 use nowsub_state::log;
 
@@ -220,6 +221,7 @@ struct App {
     window: Value,
     spout_enabled: bool,
     snapshot: HashMap<String, Value>,
+    pending_dsp: serde_json::Map<String, Value>,
     startup_status: Option<String>,
     skins: skin::Library,
     installed: bool,
@@ -721,6 +723,7 @@ impl App {
                     self.publish(message);
                 }
                 Some("inputs") => {
+                    self.snapshot.remove("inputDsp");
                     self.handle_welcome_input(&message);
                     if let Some(error) = message["error"].as_str() {
                         self.status(error);
@@ -728,6 +731,12 @@ impl App {
                     self.publish(message);
                 }
                 Some("inputSelection") => self.handle_welcome_input(&message),
+                Some("inputDsp") => {
+                    if message["saveFailed"] != true {
+                        self.pending_dsp.retain(|key, value| message[key] != *value);
+                    }
+                    self.publish(message);
+                }
                 Some("inputLevel") => post(1, json!({"kind":"event","data":message}), true),
                 Some("style") => self.publish(message),
                 _ => {}
@@ -759,6 +768,7 @@ impl App {
                         "style",
                         "language",
                         "inputs",
+                        "inputDsp",
                         "translation",
                         "translationModules",
                         "caption",
@@ -833,6 +843,41 @@ impl App {
             "setInputMeter" if mode == 1 && !self.host_input && !self.demo => {
                 let enabled = argument.as_bool().context(self.text("invalidInput"))?;
                 self.command(json!({"type":"set_input_meter","enabled":enabled}));
+            }
+            "setInputDsp" if mode == 1 && !self.host_input && !self.demo => {
+                let mut command =
+                    serde_json::Map::from_iter([("type".into(), json!("set_input_dsp"))]);
+                if let Some(gate) = argument.get("gateDb") {
+                    let gate = gate
+                        .as_f64()
+                        .map(|v| v as f32)
+                        .filter(|v| v.is_finite() && (GATE_MIN_DB..=GATE_MAX_DB).contains(v))
+                        .context(self.text("invalidInput"))?;
+                    command.insert("gateDb".into(), json!(gate));
+                }
+                if let Some(gain) = argument.get("gainDb") {
+                    let gain = gain
+                        .as_f64()
+                        .map(|v| v as f32)
+                        .filter(|v| v.is_finite() && (GAIN_MIN_DB..=GAIN_MAX_DB).contains(v))
+                        .context(self.text("invalidInput"))?;
+                    command.insert("gainDb".into(), json!(gain));
+                }
+                for key in ["denoise", "learnNoise"] {
+                    if let Some(value) = argument.get(key) {
+                        ensure!(value.is_boolean(), "{}", self.text("invalidInput"));
+                        command.insert(key.into(), value.clone());
+                    }
+                }
+                ensure!(command.len() > 1, "{}", self.text("invalidInput"));
+                if self.local {
+                    for key in ["gateDb", "gainDb", "denoise"] {
+                        if let Some(value) = command.get(key) {
+                            self.pending_dsp.insert(key.into(), value.clone());
+                        }
+                    }
+                }
+                self.command(Value::Object(command));
             }
             "chooseWelcomeInput" if mode == 1 && self.first_run => {
                 let input = match argument.as_str() {
@@ -1431,6 +1476,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         window,
         spout_enabled,
         snapshot: Default::default(),
+        pending_dsp: Default::default(),
         startup_status: None,
         skins,
         installed,
@@ -1491,6 +1537,24 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
         cancel.store(true, Ordering::Relaxed);
     }
     app.service.shutdown();
+    // A fast quit can overtake the last slider event in the connection queue.
+    if !app.pending_dsp.is_empty() {
+        if let Err(error) = nowsub_state::edit(&app.paths.state, |data| {
+            let saved = data
+                .entry(nowsub_core::dsp::STATE_KEY)
+                .or_insert_with(|| json!({}));
+            let Some(settings) = saved.as_object_mut() else {
+                return false;
+            };
+            settings.extend(app.pending_dsp);
+            true
+        }) {
+            log::error(
+                "config",
+                format_args!("input_dsp_shutdown_save_failed {error}"),
+            );
+        }
+    }
     log::info("desktop", format_args!("shutdown_complete code={code}"));
     if app.restart_requested {
         let mut restart_args = args.to_vec();

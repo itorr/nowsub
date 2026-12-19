@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{Args, LIVE_LANGUAGES};
+use crate::dsp::Compander;
 use crate::segmentation::Segmentation;
 use crate::ws::{Broadcast, LanguageSelection, LanguageState, WsHandle};
 use crate::{
@@ -260,6 +261,7 @@ pub fn run(
     let mut inputs_changed = false;
     let mut input_sample_rate = 0;
     let mut resampler: Option<LinearResampler> = None;
+    let mut compander = Compander::new(ws.dsp_settings());
 
     log::info("recognition", "pipeline_ready");
 
@@ -302,12 +304,17 @@ pub fn run(
             }
         }
         if input_reset {
+            compander.set_settings(ws.dsp_settings());
+            if let Some(sample) = compander.cancel_learning() {
+                ws.finish_learning(sample);
+            }
             inputs_changed = true;
             input_sample_rate = 0;
             buffer.clear();
             offset = 0;
             speech_started = false;
             vad.reset();
+            compander.reset();
         }
         let mut replayed_utterance = false;
         if let Some(path) = settings_path.as_deref().filter(|_| Instant::now() >= next_settings_read) {
@@ -341,8 +348,10 @@ pub fn run(
         match stream.recv_timeout(input_wait) {
             Ok(chunk) => {
                 let resync = chunk.discontinuity || chunk.sample_rate != input_sample_rate;
-                ws.observe_input(&chunk.samples, resync);
                 if resync {
+                    if let Some(sample) = compander.cancel_learning() {
+                        ws.finish_learning(sample);
+                    }
                     if input_sample_rate == 0 || last_resync.is_none_or(|last| last.elapsed() >= Duration::from_secs(15)) {
                         log::info("input", format_args!("stream_format previous_hz={input_sample_rate} sample_rate_hz={}", chunk.sample_rate));
                         last_resync = Some(Instant::now());
@@ -361,13 +370,23 @@ pub fn run(
                     speech_started = false;
                     replayed_utterance = false;
                     vad.reset();
+                    compander.reset();
                 }
-                if let Some(ref r) = resampler {
-                    let resampled = r.resample(&chunk.samples, false);
-                    buffer.extend_from_slice(&resampled);
+                let mut samples = if let Some(ref r) = resampler {
+                    r.resample(&chunk.samples, false)
                 } else {
-                    buffer.extend_from_slice(&chunk.samples);
+                    chunk.samples
+                };
+                if let Some(settings) = ws.try_dsp_settings() {
+                    compander.set_settings(settings);
                 }
+                // Learn the room tone before gain or a closed gate can change it.
+                if let Some(sample) = compander.learn(&samples) {
+                    ws.finish_learning(sample);
+                }
+                let peak = compander.process(&mut samples, 16000.0);
+                ws.observe_input(&[peak], resync);
+                buffer.extend_from_slice(&samples);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
