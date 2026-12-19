@@ -6,6 +6,7 @@ const FRAME: usize = 512;
 const HOP: usize = FRAME / 2;
 const BINS: usize = HOP + 1;
 const LEARN_HOPS: usize = 2 * 16_000 / HOP;
+const NOISE_POWER_FACTOR: f32 = 2.5; // Allow about 4 dB of variation above the learned mean.
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct Profile {
@@ -140,11 +141,11 @@ impl Denoiser {
         let stft = &mut self.stft;
         let out = self.output[stft.pos];
         if stft.push(gated) {
-            let power_gain = gain_linear * gain_linear;
+            let noise_scale = NOISE_POWER_FACTOR * gain_linear * gain_linear;
             for (k, (&noise, mask)) in profile.power.iter().zip(&mut self.mask).enumerate() {
                 // Open quickly for speech, close more slowly to reduce musical noise.
                 let power = stft.bins[k].norm_sqr().max(1e-20);
-                let target = (1.0 - 2.0 * noise * power_gain / power).max(0.1);
+                let target = (1.0 - noise * noise_scale / power).max(0.1);
                 *mask += (target - *mask) * if target > *mask { 0.8 } else { 0.35 };
                 stft.bins[k] *= *mask;
                 if k > 0 && k < HOP {
@@ -220,6 +221,20 @@ mod tests {
         for _ in 0..FRAME * 2 {
             assert_eq!(filter.process(0.0, 1.0, &profile), 0.0);
         }
+    }
+
+    #[test]
+    fn learned_hum_can_rise_four_db_and_still_get_full_reduction() {
+        let profile = learn(hum).unwrap();
+        let mut filter = Denoiser::default();
+        let mut peak = 0.0_f32;
+        for i in 0..16_000 {
+            let out = filter.process(1.6 * hum(i), 1.0, &profile);
+            if i >= 4_096 {
+                peak = peak.max(out.abs());
+            }
+        }
+        assert!((0.0038..0.0042).contains(&peak), "peak={peak}");
     }
 
     #[test]
