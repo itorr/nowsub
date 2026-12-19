@@ -200,6 +200,17 @@ fn remember(
 }
 
 #[test]
+fn failed_save_replays_controls_but_never_learning() {
+    let mut pending = PendingDsp::default();
+    pending.remember(&json!({"editId":1, "gainDb":10}));
+    pending.remember(&json!({"editId":2, "learnNoise":true}));
+    pending.acknowledge(&json!({"ack":2, "gainDb":10, "saveFailed":true}));
+    assert_eq!(pending.replay().unwrap(), json!({"type":"set_input_dsp","gainDb":10,"editId":1}));
+    pending.acknowledge(&json!({"ack":1, "gainDb":10, "saveFailed":false}));
+    assert!(pending.replay().is_none());
+}
+
+#[test]
 fn superseded_controls_do_not_replay_on_reconnect_or_quit() {
     let mut pending = PendingDsp::default();
     pending.remember(&json!({"editId":1, "gateDb":-30, "gainDb":7}));

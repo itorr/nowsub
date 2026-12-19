@@ -160,7 +160,12 @@ impl DspState {
             self.value.learning = Some(Instant::now());
         }
         if self.value == before {
-            return false;
+            let retry = self.save_failed
+                && (patch["gainDb"].is_number()
+                    || patch["gateDb"].is_number()
+                    || patch["denoise"].is_boolean());
+            self.changed |= retry;
+            return retry;
         }
         if self.value.gate_db != before.gate_db {
             self.dirty
@@ -501,6 +506,32 @@ mod tests {
         assert!(restored.value.denoise);
         assert_eq!(restored.value.profile, state.value.profile);
         std::fs::remove_file(root.join("nowsub.json"))?;
+        std::fs::remove_file(root.join(".nowsub-lock"))?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn identical_edit_retries_a_failed_save() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("nowsub-dsp-retry-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let file = root.join("nowsub.json");
+        nowsub_state::set(&root, STATE_KEY, json!({"gainDb":8}))?;
+        let original = std::fs::read(&file)?;
+        let mut state = DspState::at_path(Some(root.clone()));
+        // A non-object root makes the shared editor reject writes on every platform.
+        std::fs::write(&file, "[]")?;
+        let patch = json!({"gainDb":10});
+        assert!(state.apply(&patch));
+        assert!(state.flush_changes());
+        assert!(state.save_failed);
+        assert!(!state.flush_changes());
+        std::fs::write(&file, original)?;
+        assert!(state.apply(&patch));
+        assert!(state.flush_changes());
+        assert!(!state.save_failed);
+        assert_eq!(DspState::at_path(Some(root.clone())).value.gain_db, 10.0);
+        assert!(!state.apply(&patch));
+        std::fs::remove_file(file)?;
         std::fs::remove_file(root.join(".nowsub-lock"))?;
         std::fs::remove_dir(root)
     }
