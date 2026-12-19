@@ -126,7 +126,7 @@ impl DspState {
         Self::at_path(path)
     }
 
-    fn at_path(path: Option<PathBuf>) -> Self {
+    pub(crate) fn at_path(path: Option<PathBuf>) -> Self {
         let mut value = DspSettings::default();
         if let Some(mut patch) = path
             .as_deref()

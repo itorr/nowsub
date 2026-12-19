@@ -914,6 +914,10 @@ mod tests {
     }
 
     fn isolated_server() -> (WsHandle, std::net::SocketAddr, thread::JoinHandle<()>) {
+        test_server(DspState::default())
+    }
+
+    fn test_server(dsp: DspState) -> (WsHandle, std::net::SocketAddr, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -932,10 +936,36 @@ mod tests {
                 &peak,
                 &settings,
                 StyleState::default(),
-                DspState::default(),
+                dsp,
             )
         });
         (handle, addr, server)
+    }
+
+    #[test]
+    fn desktop_exit_flushes_another_controllers_last_edit() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("nowsub-dsp-quit-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let (handle, addr, server) = test_server(DspState::at_path(Some(root.clone())));
+        let mut desktop = connect(addr);
+        let mut controller = connect(addr);
+        let edit = json!({"type":"set_input_dsp","gainDb":8,"editId":1});
+        controller.send(Message::Text(edit.to_string())).unwrap();
+        assert_eq!(receive(&mut desktop)["savePending"], true);
+        let quit = json!({"type":"set_input_dsp","flush":true,"editId":u64::MAX});
+        desktop.send(Message::Text(quit.to_string())).unwrap();
+        let mut reply = receive(&mut desktop);
+        if reply["ack"].is_null() {
+            reply = receive(&mut desktop);
+        }
+        assert_eq!(reply["ack"], u64::MAX);
+        assert_eq!(reply["savePending"], false);
+        assert_eq!(DspState::at_path(Some(root.clone())).settings().gain_db, 8.0);
+        drop(handle);
+        server.join().unwrap();
+        std::fs::remove_file(root.join("nowsub.json"))?;
+        std::fs::remove_file(root.join(".nowsub-lock"))?;
+        std::fs::remove_dir(root)
     }
 
     #[test]

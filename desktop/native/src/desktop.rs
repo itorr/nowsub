@@ -319,14 +319,13 @@ impl App {
         let _ = self.connection.send(value);
     }
     fn flush_input_dsp(&mut self) {
-        if self.pending_dsp.is_empty() {
+        if self.demo || self.connection_commands.is_some() || (!self.local && self.pending_dsp.is_empty()) {
             return;
         }
-        // The desktop kills the service on exit. Let it confirm the winning edits first.
+        // Another controller may own the final pending edit when we stop the child.
         self.command(json!({"type":"set_input_dsp","flush":true,"editId":u64::MAX}));
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
-        while !self.pending_dsp.is_empty() {
-            let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+        while let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
             let Ok(event) = self.pending.recv_timeout(wait) else { break };
             if let Notice::Frame(message) = event {
                 if message["type"] == "inputDsp" {
@@ -890,9 +889,7 @@ impl App {
                 let id = argument["editId"].as_u64().context(self.text("invalidInput"))?;
                 command.insert("editId".into(), json!(id));
                 let command = Value::Object(command);
-                if self.local {
-                    self.pending_dsp.remember(&command);
-                }
+                self.pending_dsp.remember(&command);
                 self.command(command);
             }
             "chooseWelcomeInput" if mode == 1 && self.first_run => {
@@ -1554,7 +1551,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     app.service.shutdown();
     // A fast quit can overtake the last slider event in the connection queue.
     let unsaved = app.pending_dsp.changes();
-    if !unsaved.is_empty() {
+    if app.local && !unsaved.is_empty() {
         if let Err(error) = nowsub_core::dsp::save_changes(&app.paths.state, &unsaved) {
             log::error(
                 "config",

@@ -211,7 +211,7 @@ fn only_unsaved_winning_edits_survive_until_flush() {
     pending.acknowledge(&json!({"ack":4, "gainDb":10, "gateDb":-25, "savePending":true}));
     assert_eq!(Value::Object(pending.changes()), json!({"gainDb":10}));
     pending.acknowledge(&json!({"ack":4, "gainDb":10, "gateDb":-25, "savePending":false}));
-    assert!(pending.is_empty());
+    assert!(pending.changes().is_empty());
 }
 
 #[test]
