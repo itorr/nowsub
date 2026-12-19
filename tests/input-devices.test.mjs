@@ -79,6 +79,8 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   gate.value = '-30';
   gate.dispatchEvent(new Event('input'));
   const gateId = expectEdit({ gateDb: -30 });
+  gate.dispatchEvent(new Event('pointerup'));
+  expectEdit({ flush: true });
   assert.equal(node('.input-popup').style.left, '50%');
   assert.equal(node('#input-db').textContent, '-40 dB');
   inputs.updateLevel(0);
@@ -107,6 +109,7 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   move('pointermove', 70);
   const dragId = expectEdit({ gainDb: 1 });
   move('pointercancel', 70);
+  expectEdit({ flush: true });
   move('pointermove', 50);
   assert.equal(gain.value, '1');
   inputs.updateDsp({ ...snapshot, gainDb: 1, ack: dragId });

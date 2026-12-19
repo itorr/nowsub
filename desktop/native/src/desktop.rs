@@ -318,6 +318,26 @@ impl App {
     fn command(&self, value: Value) {
         let _ = self.connection.send(value);
     }
+    fn flush_input_dsp(&mut self) {
+        if self.pending_dsp.is_empty() {
+            return;
+        }
+        // The desktop kills the service on exit. Let it confirm the winning edits first.
+        self.command(json!({"type":"set_input_dsp","flush":true,"editId":u64::MAX}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+        while !self.pending_dsp.is_empty() {
+            let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+            let Ok(event) = self.pending.recv_timeout(wait) else { break };
+            if let Notice::Frame(message) = event {
+                if message["type"] == "inputDsp" {
+                    self.pending_dsp.acknowledge(&message);
+                    if message["ack"] == u64::MAX {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     fn publish_welcome(&mut self, error: Option<&str>) {
         self.publish(json!({
             "type":"welcome","active":self.first_run,"pending":self.welcome_input.is_some(),"error":error
@@ -860,7 +880,7 @@ impl App {
                         .context(self.text("invalidInput"))?;
                     command.insert("gainDb".into(), json!(gain));
                 }
-                for key in ["denoise", "learnNoise"] {
+                for key in ["denoise", "learnNoise", "flush"] {
                     if let Some(value) = argument.get(key) {
                         ensure!(value.is_boolean(), "{}", self.text("invalidInput"));
                         command.insert(key.into(), value.clone());
@@ -1526,6 +1546,7 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
             spout_height,
         )
     };
+    app.flush_input_dsp();
     app.stop.store(true, Ordering::Relaxed);
     for cancel in app.translation_tasks.iter().flatten() {
         cancel.store(true, Ordering::Relaxed);

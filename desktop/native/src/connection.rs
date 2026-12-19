@@ -29,9 +29,14 @@ impl PendingDsp {
 
     pub fn acknowledge(&mut self, message: &Value) {
         let Some(ack) = message["ack"].as_u64() else { return };
+        let unsaved = message["savePending"] == true || message["saveFailed"] == true;
         self.0.retain(|key, (id, value)| {
-            *id > ack || (message["saveFailed"] == true && message[*key] == *value)
+            *id > ack || (unsaved && message[*key] == *value)
         });
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub fn changes(&self) -> Map<String, Value> {
@@ -197,6 +202,16 @@ fn remember(
         }
         _ => {}
     }
+}
+
+#[test]
+fn only_unsaved_winning_edits_survive_until_flush() {
+    let mut pending = PendingDsp::default();
+    pending.remember(&json!({"editId":4, "gainDb":10, "gateDb":-30}));
+    pending.acknowledge(&json!({"ack":4, "gainDb":10, "gateDb":-25, "savePending":true}));
+    assert_eq!(Value::Object(pending.changes()), json!({"gainDb":10}));
+    pending.acknowledge(&json!({"ack":4, "gainDb":10, "gateDb":-25, "savePending":false}));
+    assert!(pending.is_empty());
 }
 
 #[test]

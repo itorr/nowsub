@@ -121,6 +121,13 @@ export function mountInputDevices(row, t, call) {
   }
 
   function wireControl(control, key, render) {
+    let adjusted = false;
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture', 'keyup', 'blur']) {
+      control.addEventListener(type, () => {
+        if (adjusted) edit({ flush: true });
+        adjusted = false;
+      });
+    }
     control.addEventListener('keydown', () => { control.dataset.keyboard = ''; });
     for (const type of ['pointerdown', 'blur']) {
       control.addEventListener(type, () => { delete control.dataset.keyboard; });
@@ -130,6 +137,7 @@ export function mountInputDevices(row, t, call) {
       const value = Number(control.value);
       if (!Number.isFinite(value)) return;
       render();
+      adjusted = true;
       edit({ [key]: value });
     });
     control.addEventListener('wheel', event => {

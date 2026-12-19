@@ -94,6 +94,8 @@ pub(crate) struct DspState {
     value: DspSettings,
     path: Option<PathBuf>,
     dirty: Map<String, Value>,
+    pending_save: Option<(Instant, Instant)>,
+    save_now: bool,
     changed: bool,
     learn_failed: bool,
     save_failed: bool,
@@ -160,13 +162,14 @@ impl DspState {
         self.value.apply(patch);
         if patch["learnNoise"] == true && self.value.learning.is_none() {
             self.value.learning = Some(Instant::now());
+            self.learn_failed = false;
         }
+        let retry = self.save_failed
+            && (patch["gainDb"].is_number()
+                || patch["gateDb"].is_number()
+                || patch["denoise"].is_boolean());
+        self.save_now |= patch["flush"] == true || retry;
         if self.value == before {
-            let retry = self.save_failed
-                && (patch["gainDb"].is_number()
-                    || patch["gateDb"].is_number()
-                    || patch["denoise"].is_boolean());
-            self.changed |= retry;
             return retry;
         }
         if self.value.gate_db != before.gate_db {
@@ -180,8 +183,13 @@ impl DspState {
         if self.value.denoise != before.denoise {
             self.dirty
                 .insert("denoise".into(), json!(self.value.denoise));
+            self.save_now = true;
         }
-        self.learn_failed = false;
+        if self.value.gate_db != before.gate_db || self.value.gain_db != before.gain_db {
+            let now = Instant::now();
+            let first = self.pending_save.map_or(now, |(first, _)| first);
+            self.pending_save = Some((first, now));
+        }
         self.changed = true;
         true
     }
@@ -195,6 +203,7 @@ impl DspState {
         if let Some(profile) = sample.profile {
             self.dirty.insert("noiseProfile".into(), json!(profile));
             self.dirty.insert("denoise".into(), json!(true));
+            self.save_now = true;
             self.value.profile = Some(Arc::new(profile));
             self.value.denoise = true;
         }
@@ -209,6 +218,7 @@ impl DspState {
         snapshot["learning"] = json!(self.value.learning.is_some());
         snapshot["learnFailed"] = json!(self.learn_failed);
         snapshot["saveFailed"] = json!(self.save_failed);
+        snapshot["savePending"] = json!(self.pending_save.is_some());
     }
 
     pub fn snapshot(&self, ack: Option<u64>) -> String {
@@ -220,7 +230,7 @@ impl DspState {
         snapshot.to_string()
     }
 
-    pub fn flush_changes(&mut self) -> bool {
+    pub fn flush_changes(&mut self, shutdown: bool) -> bool {
         if let Some(started) = self
             .value
             .learning
@@ -231,17 +241,24 @@ impl DspState {
                 profile: None,
             });
         }
-        if !std::mem::take(&mut self.changed) {
-            return false;
+        let changed = std::mem::take(&mut self.changed);
+        let due = std::mem::take(&mut self.save_now)
+            || shutdown
+            || self.path.is_none()
+            || self.pending_save.is_some_and(|(first, updated)| {
+                updated.elapsed() >= Duration::from_millis(120)
+                    || first.elapsed() >= Duration::from_secs(1)
+            });
+        if !due || self.dirty.is_empty() {
+            return changed;
         }
-        if !self.dirty.is_empty() {
-            self.save_failed = self
-                .path
-                .as_ref()
-                .is_some_and(|path| save_changes(path, &self.dirty).is_err());
-            if !self.save_failed {
-                self.dirty.clear();
-            }
+        self.pending_save = None;
+        self.save_failed = self
+            .path
+            .as_ref()
+            .is_some_and(|path| save_changes(path, &self.dirty).is_err());
+        if !self.save_failed {
+            self.dirty.clear();
         }
         true
     }
@@ -522,7 +539,7 @@ mod tests {
         assert_eq!(state.value.gain_db, GAIN_MIN_DB);
         assert!(!state.apply(&json!({"gainDb": -10, "gateDb": -61, "denoise":true})));
         assert!(state.apply(&json!({"learnNoise": true})));
-        assert!(state.flush_changes());
+        assert!(state.flush_changes(false));
         assert_eq!(nowsub_state::get(&root, STATE_KEY).unwrap()["gainDb"], -24);
         let mut audio = Compander::new(state.settings());
         // The learning tap still sees background noise below the closed gate.
@@ -532,10 +549,10 @@ mod tests {
         assert_eq!(peak_of(&quiet), 0.0);
         state.finish(audio.learn(&vec![0.005; 16000]).unwrap());
         assert!(state.value.denoise);
-        assert!(state.flush_changes());
+        assert!(state.flush_changes(false));
         // A second instance loaded before learning must only replace its own edits.
         assert!(second.apply(&json!({"gainDb":32})));
-        assert!(second.flush_changes());
+        assert!(second.flush_changes(true));
         let mut saved = reload();
         assert_eq!(saved.value.gain_db, 32.0);
         assert_eq!(saved.value.gate_db, -30.0);
@@ -543,13 +560,45 @@ mod tests {
         assert!(saved.value.denoise);
         assert!(!saved.snapshot(None).contains("power"));
         assert!(saved.apply(&json!({"denoise":false})));
-        saved.flush_changes();
+        saved.flush_changes(false);
         let mut restored = reload();
         assert!(!restored.value.denoise);
         assert!(restored.apply(&json!({"denoise":true})));
         assert!(restored.value.denoise);
         assert_eq!(restored.value.profile, state.value.profile);
         std::fs::remove_file(root.join("nowsub.json"))?;
+        std::fs::remove_file(root.join(".nowsub-lock"))?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn sweep_applies_immediately_and_saves_on_release_idle_or_shutdown() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("nowsub-dsp-sweep-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let reload = || DspState::at_path(Some(root.clone()));
+        let mut state = reload();
+        for gate in -59..=0 {
+            assert!(state.apply(&json!({"gateDb":gate})));
+            assert!(state.flush_changes(false));
+            assert_eq!(state.settings().gate_db, gate as f32);
+        }
+        let file = root.join("nowsub.json");
+        assert!(!file.exists());
+        state.apply(&json!({"flush":true}));
+        assert!(state.flush_changes(false));
+        assert_eq!(reload().value.gate_db, 0.0);
+        assert!(!state.flush_changes(false));
+        state.apply(&json!({"gainDb":6}));
+        assert!(state.flush_changes(false));
+        let past = Instant::now() - Duration::from_millis(125);
+        state.pending_save = Some((past, past));
+        assert!(state.flush_changes(false));
+        assert_eq!(reload().value.gain_db, 6.0);
+        state.apply(&json!({"gainDb":8}));
+        assert!(state.flush_changes(false));
+        assert!(state.flush_changes(true));
+        assert_eq!(reload().value.gain_db, 8.0);
+        std::fs::remove_file(file)?;
         std::fs::remove_file(root.join(".nowsub-lock"))?;
         std::fs::remove_dir(root)
     }
@@ -566,12 +615,12 @@ mod tests {
         std::fs::write(&file, "[]")?;
         let patch = json!({"gainDb":10});
         assert!(state.apply(&patch));
-        assert!(state.flush_changes());
+        assert!(state.flush_changes(true));
         assert!(state.save_failed);
-        assert!(!state.flush_changes());
+        assert!(!state.flush_changes(false));
         std::fs::write(&file, original)?;
         assert!(state.apply(&patch));
-        assert!(state.flush_changes());
+        assert!(state.flush_changes(false));
         assert!(!state.save_failed);
         assert_eq!(DspState::at_path(Some(root.clone())).value.gain_db, 10.0);
         assert!(!state.apply(&patch));
@@ -653,7 +702,7 @@ mod tests {
         state.finish(late);
         assert!(!state.value.denoise);
         state.value.learning = Some(Instant::now() - Duration::from_secs(6));
-        state.flush_changes();
+        state.flush_changes(false);
         assert!(state.learn_failed);
         assert!(state.value.learning.is_none());
         assert_eq!(state.value.profile, learned.profile);

@@ -234,7 +234,7 @@ pub fn serve(
     language: Option<Arc<LanguageSelection>>,
     commands: Option<SyncSender<Command>>,
     port: u16,
-) -> anyhow::Result<(WsHandle, u16)> {
+) -> anyhow::Result<(WsHandle, u16, thread::JoinHandle<()>)> {
     let listener = bind_listener(port).map_err(|error| {
         nowsub_state::log::error("api", format_args!("listen_failed port={port} {error}"));
         error
@@ -249,7 +249,7 @@ pub fn serve(
     *handle.input_dsp.lock().unwrap() = dsp.settings();
     let input_peak = handle.input_peak.clone();
     let input_dsp = handle.input_dsp.clone();
-    thread::Builder::new()
+    let worker = thread::Builder::new()
         .name("ws-standalone".into())
         .spawn(move || {
             run_standalone_server(
@@ -265,7 +265,7 @@ pub fn serve(
                 dsp,
             )
         })?;
-    Ok((handle, address.port()))
+    Ok((handle, address.port(), worker))
 }
 
 struct CaptionEndpoint {
@@ -324,6 +324,7 @@ struct Client {
     writable: bool,
     input_meter: bool,
     dsp_ack: Option<u64>,
+    dsp_reply: bool,
     input_revision: Option<u64>,
     pending: CommandReplies,
 }
@@ -363,6 +364,7 @@ impl Client {
             writable,
             input_meter: false,
             dsp_ack: None,
+            dsp_reply: false,
             input_revision: None,
             pending: CommandReplies::default(),
         })
@@ -387,6 +389,7 @@ fn service_client(
         writable,
         input_meter,
         dsp_ack,
+        dsp_reply,
         input_revision,
     } = client;
     while let Some(reply) = pending.front() {
@@ -446,14 +449,11 @@ fn service_client(
                     continue;
                 }
                 if message["type"] == "set_input_dsp" {
-                    let changed = dsp.apply(&message);
+                    dsp.apply(&message);
+                    *dsp_reply = true;
                     if let Some(id) = message["editId"].as_u64() {
                         // Ordered per connection. A later writer can win this same pass.
                         *dsp_ack = Some(id);
-                    } else if !changed
-                        && !keep_socket(socket.write(Message::Text(dsp.snapshot(None))))
-                    {
-                        return false;
                     }
                     continue;
                 }
@@ -675,14 +675,14 @@ fn run_standalone_server(
         if style_changed {
             broadcast(&mut clients, &styles.snapshot());
         }
-        let changed = dsp.flush_changes();
+        let changed = dsp.flush_changes(false);
         if changed {
             *input_dsp.lock().unwrap() = dsp.settings();
         }
         clients.retain_mut(|client| {
-            let ack = client.dsp_ack.take();
-            !client.writable || (!changed && ack.is_none())
-                || keep_socket(client.socket.send(Message::Text(dsp.snapshot(ack))))
+            let reply = std::mem::take(&mut client.dsp_reply);
+            !client.writable || (!changed && !reply)
+                || keep_socket(client.socket.send(Message::Text(dsp.snapshot(client.dsp_ack))))
         });
         if last_level.elapsed() >= Duration::from_millis(60) {
             last_level = Instant::now();
@@ -733,7 +733,7 @@ fn run_standalone_server(
     }
 
     styles.save_pending(true);
-    dsp.flush_changes();
+    dsp.flush_changes(true);
     for client in &mut clients {
         let _ = client.socket.close(None);
     }
@@ -907,7 +907,7 @@ mod tests {
             receive(&mut client),
             json!({"type":"inputDsp","gateDb":-36.0,"gainDb":6.0,
                 "denoise":false,"hasNoiseProfile":false,"learning":false,
-                "learnFailed":false,"saveFailed":false})
+                "learnFailed":false,"saveFailed":false,"savePending":false})
         );
         assert_eq!(handle.dsp_settings().gate_db, -36.0);
         assert_eq!(handle.dsp_settings().gain_db, 6.0);
@@ -961,12 +961,12 @@ mod tests {
             assert_eq!(reply["ack"], id);
         }
         edit(&mut b, 43, 10, -35);
-        for socket in [&mut a, &mut b] {
+        for (socket, id) in [(&mut a, 17), (&mut b, 43)] {
             let mut reply = receive(socket);
             if reply["gainDb"] != 10.0 {
-                assert!(reply["ack"].is_null());
                 reply = receive(socket);
             }
+            assert_eq!(reply["ack"], id);
             assert_eq!(reply["gainDb"], 10.0);
             assert_eq!(reply["gateDb"], -35.0);
         }
