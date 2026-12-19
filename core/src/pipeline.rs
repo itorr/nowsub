@@ -381,7 +381,7 @@ pub fn run(
                 if let Some(sample) = learned {
                     ws.finish_learning(sample);
                 }
-                ws.observe_input(&[peak], resync);
+                ws.observe_input(peak, resync);
                 buffer.extend_from_slice(&samples);
             }
             Err(RecvTimeoutError::Timeout) => {}

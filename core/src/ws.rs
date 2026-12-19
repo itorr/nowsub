@@ -117,17 +117,13 @@ impl WsHandle {
         let _ = self.tx.try_send(Outbound::Noise(sample));
     }
 
-    pub fn observe_input(&self, samples: &[f32], reset: bool) {
+    pub fn observe_input(&self, peak: f32, reset: bool) {
         // 没有客户端测试时跳过采样；电平显示不能阻塞识别。
         let Ok(mut meter) = self.input_peak.try_lock() else {
             return;
         };
-        if let Some(peak) = meter.as_mut() {
-            let previous = if reset { 0.0 } else { *peak };
-            *peak = samples
-                .iter()
-                .fold(previous, |max, sample| max.max(sample.abs()))
-                .min(1.0);
+        if let Some(previous) = meter.as_mut() {
+            *previous = if reset { peak } else { previous.max(peak) };
         }
     }
 
@@ -843,18 +839,18 @@ mod tests {
     }
 
     #[test]
-    fn input_meter_accumulates_absolute_peaks_only_while_enabled() {
+    fn input_meter_accumulates_processed_peaks_only_while_enabled() {
         let handle = make_handle(sync_channel(1).0);
-        handle.observe_input(&[1.0], false);
+        handle.observe_input(1.0, false);
         assert_eq!(*handle.input_peak.lock().unwrap(), None);
         *handle.input_peak.lock().unwrap() = Some(0.0);
-        handle.observe_input(&[-0.75, 0.25], true);
-        handle.observe_input(&[0.1], false);
+        handle.observe_input(0.75, true);
+        handle.observe_input(0.1, false);
         assert_eq!(*handle.input_peak.lock().unwrap(), Some(0.75));
-        handle.observe_input(&[1.5], false);
+        handle.observe_input(1.0, false);
         assert_eq!(*handle.input_peak.lock().unwrap(), Some(1.0));
-        handle.observe_input(&[0.0], true);
-        assert_eq!(*handle.input_peak.lock().unwrap(), Some(0.0));
+        handle.observe_input(0.25, true);
+        assert_eq!(*handle.input_peak.lock().unwrap(), Some(0.25));
     }
 
     #[test]
