@@ -859,9 +859,7 @@ mod tests {
 
     #[test]
     fn input_meter_only_reaches_subscribed_native_clients() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (handle, port) = serve("speech".into(), stop.clone(), None, None, 0).unwrap();
-        let addr = ([127, 0, 0, 1], port).into();
+        let (handle, addr, server) = isolated_server();
         let mut client = connect(addr);
         let mut observer = connect(addr);
         let mut browser =
@@ -890,14 +888,13 @@ mod tests {
         assert_eq!(receive(&mut observer)["type"], "inputLevel");
         handle.send(caption("已停止"), None);
         assert_eq!(receive(&mut client)["type"], "caption");
-        stop.store(true, Ordering::SeqCst);
+        drop(handle);
+        server.join().unwrap();
     }
 
     #[test]
     fn input_dsp_updates_handle_and_broadcasts_only_to_native_clients() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (handle, port) = serve("speech".into(), stop.clone(), None, None, 0).unwrap();
-        let addr = ([127, 0, 0, 1], port).into();
+        let (handle, addr, server) = isolated_server();
         let mut client = connect(addr);
         let mut browser =
             connect_request(addr, Some("https://nowsub.magiconch.com"), None).unwrap();
@@ -916,7 +913,8 @@ mod tests {
         assert_eq!(handle.dsp_settings().gain_db, 6.0);
         handle.send(caption("ok"), None);
         assert_eq!(receive(&mut browser)["type"], "caption");
-        stop.store(true, Ordering::SeqCst);
+        drop(handle);
+        server.join().unwrap();
     }
 
     fn isolated_server() -> (WsHandle, std::net::SocketAddr, thread::JoinHandle<()>) {
