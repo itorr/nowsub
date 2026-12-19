@@ -14,6 +14,39 @@ use tungstenite::{stream::MaybeTlsStream, Message};
 use url::Url;
 use nowsub_state::log;
 
+#[derive(Default)]
+pub struct PendingDsp(std::collections::BTreeMap<&'static str, (u64, Value)>);
+
+impl PendingDsp {
+    pub fn remember(&mut self, command: &Value) {
+        // Only replay persistent controls, never a one-shot noise capture.
+        for key in ["gateDb", "gainDb", "denoise"] {
+            if let Some(value) = command.get(key) {
+                self.0.insert(key, (command["editId"].as_u64().unwrap_or_default(), value.clone()));
+            }
+        }
+    }
+
+    pub fn acknowledge(&mut self, message: &Value) {
+        let Some(ack) = message["ack"].as_u64() else { return };
+        self.0.retain(|key, (id, value)| {
+            *id > ack || (message["saveFailed"] == true && message[*key] == *value)
+        });
+    }
+
+    pub fn changes(&self) -> Map<String, Value> {
+        self.0.iter().map(|(key, (_, value))| ((*key).into(), value.clone())).collect()
+    }
+
+    fn replay(&self) -> Option<Value> {
+        let latest = self.0.values().map(|(id, _)| *id).max()?;
+        let mut message = self.changes();
+        message.insert("type".into(), json!("set_input_dsp"));
+        message.insert("editId".into(), json!(latest));
+        Some(Value::Object(message))
+    }
+}
+
 pub fn start(
     endpoint: Url,
     language: String,
@@ -25,7 +58,7 @@ pub fn start(
         let mut desired = [json!({"type":"set_language","lang":language}), Value::Null];
         let mut selected_input = None;
         let mut audcore_input = None;
-        let mut input_dsp = Map::new();
+        let mut input_dsp = PendingDsp::default();
         let mut style = Map::new();
         let mut list_inputs = false;
         let mut connection_failed = false;
@@ -48,11 +81,7 @@ pub fn start(
                     .chain(list_inputs.then(|| json!({"type":"get_inputs"})))
                     .chain(selected_input.iter().cloned())
                     .chain(audcore_input.iter().cloned())
-                    .chain((!input_dsp.is_empty()).then(|| {
-                        let mut message = input_dsp.clone();
-                        message.insert("type".into(), json!("set_input_dsp"));
-                        Value::Object(message)
-                    }))
+                    .chain(input_dsp.replay())
                     .chain((!style.is_empty()).then(|| json!({"type":"set_style","data":style})));
                 if initial
                     .into_iter()
@@ -79,7 +108,7 @@ pub fn start(
                                 if let Ok(value) = serde_json::from_str(&text) {
                                     let value: Value = value;
                                     if value["type"] == "inputDsp" {
-                                        input_dsp.retain(|key, pending| value[key] != *pending);
+                                        input_dsp.acknowledge(&value);
                                     }
                                     if value["type"] == "inputs" {
                                         if value["locked"] == true {
@@ -145,7 +174,7 @@ fn remember(
     desired: &mut [Value; 2],
     input: &mut Option<Value>,
     audcore: &mut Option<Value>,
-    input_dsp: &mut Map<String, Value>,
+    input_dsp: &mut PendingDsp,
     style: &mut Map<String, Value>,
     list: &mut bool,
 ) {
@@ -159,14 +188,7 @@ fn remember(
                 *input = Some(item.clone());
             }
         }
-        Some("set_input_dsp") => {
-            // Never replay a one-shot noise capture after a reconnect.
-            for key in ["gateDb", "gainDb", "denoise"] {
-                if let Some(value) = item.get(key) {
-                    input_dsp.insert(key.into(), value.clone());
-                }
-            }
-        }
+        Some("set_input_dsp") => input_dsp.remember(item),
         Some("get_inputs") => *list = true,
         Some("set_style") => {
             if let Some(data) = item["data"].as_object() {
@@ -175,4 +197,17 @@ fn remember(
         }
         _ => {}
     }
+}
+
+#[test]
+fn superseded_controls_do_not_replay_on_reconnect_or_quit() {
+    let mut pending = PendingDsp::default();
+    pending.remember(&json!({"editId":1, "gateDb":-30, "gainDb":7}));
+    pending.remember(&json!({"editId":2, "gainDb":8}));
+    pending.remember(&json!({"editId":3, "gainDb":7}));
+    pending.acknowledge(&json!({"ack":1, "gateDb":-34, "gainDb":7}));
+    assert_eq!(pending.replay().unwrap(), json!({"type":"set_input_dsp","editId":3,"gainDb":7}));
+    pending.acknowledge(&json!({"ack":3, "gateDb":-34, "gainDb":10}));
+    assert!(pending.replay().is_none());
+    assert!(pending.changes().is_empty());
 }

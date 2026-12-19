@@ -47,6 +47,8 @@
 
 `inputs` 快照和本机 `inputDsp` 推送均包含 `gateDb`、`gainDb`、`denoise`、`hasNoiseProfile`、`learning`、`learnFailed` 和 `saveFailed`。学习失败保留原频谱。桌面版将设置及频谱保存到 `nowsub.json` 的 `input-dsp` 项，原始音频与频谱均不通过 WebSocket 发送。
 
+`set_input_dsp` 可附带本连接内递增的整数 `editId`。仅发送方收到的 `inputDsp` 带有 `ack`，表示已处理到该编号。多个客户端同时操作时，快照为本轮最终值，可能与提交值不同。
+
 可以查询或切换实时翻译。启用时按识别语种选择方向。翻译模块需由客户端或部署程序先准备。
 
 ```json

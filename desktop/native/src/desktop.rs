@@ -221,7 +221,7 @@ struct App {
     window: Value,
     spout_enabled: bool,
     snapshot: HashMap<String, Value>,
-    pending_dsp: serde_json::Map<String, Value>,
+    pending_dsp: connection::PendingDsp,
     startup_status: Option<String>,
     skins: skin::Library,
     installed: bool,
@@ -732,9 +732,7 @@ impl App {
                 }
                 Some("inputSelection") => self.handle_welcome_input(&message),
                 Some("inputDsp") => {
-                    if message["saveFailed"] != true {
-                        self.pending_dsp.retain(|key, value| message[key] != *value);
-                    }
+                    self.pending_dsp.acknowledge(&message);
                     self.publish(message);
                 }
                 Some("inputLevel") => post(1, json!({"kind":"event","data":message}), true),
@@ -870,14 +868,13 @@ impl App {
                     }
                 }
                 ensure!(command.len() > 1, "{}", self.text("invalidInput"));
+                let id = argument["editId"].as_u64().context(self.text("invalidInput"))?;
+                command.insert("editId".into(), json!(id));
+                let command = Value::Object(command);
                 if self.local {
-                    for key in ["gateDb", "gainDb", "denoise"] {
-                        if let Some(value) = command.get(key) {
-                            self.pending_dsp.insert(key.into(), value.clone());
-                        }
-                    }
+                    self.pending_dsp.remember(&command);
                 }
-                self.command(Value::Object(command));
+                self.command(command);
             }
             "chooseWelcomeInput" if mode == 1 && self.first_run => {
                 let input = match argument.as_str() {
@@ -1538,8 +1535,9 @@ fn app_main(args: &[String], paths: Paths, language: &str) -> Result<i32> {
     }
     app.service.shutdown();
     // A fast quit can overtake the last slider event in the connection queue.
-    if !app.pending_dsp.is_empty() {
-        if let Err(error) = nowsub_core::dsp::save_changes(&app.paths.state, &app.pending_dsp) {
+    let unsaved = app.pending_dsp.changes();
+    if !unsaved.is_empty() {
+        if let Err(error) = nowsub_core::dsp::save_changes(&app.paths.state, &unsaved) {
             log::error(
                 "config",
                 format_args!("input_dsp_shutdown_save_failed {error}"),

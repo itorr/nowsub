@@ -34,6 +34,15 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
 
   const calls = [];
   const inputs = mountInputDevices(node('row'), key => key, (...args) => calls.push(args));
+  let lastId = 0;
+  function expectEdit(patch) {
+    const [method, { editId, ...values }] = calls.pop();
+    assert.equal(method, 'setInputDsp');
+    assert.ok(editId > lastId);
+    assert.deepEqual(values, patch);
+    lastId = editId;
+    return editId;
+  }
   const snapshot = {
     inputMeter: true,
     active: 'default',
@@ -69,18 +78,20 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   // Adjusting gate and gain sends setInputDsp immediately.
   gate.value = '-30';
   gate.dispatchEvent(new Event('input'));
-  assert.deepEqual(calls.pop(), ['setInputDsp', { gateDb: -30 }]);
+  const gateId = expectEdit({ gateDb: -30 });
   assert.equal(node('.input-popup').style.left, '50%');
   assert.equal(node('#input-db').textContent, '-40 dB');
   inputs.updateLevel(0);
   assert.equal(node('#input-db').textContent, '−∞ dB');
   gain.value = '32';
   gain.dispatchEvent(new Event('input'));
-  assert.deepEqual(calls.pop(), ['setInputDsp', { gainDb: 32 }]);
+  const gainId = expectEdit({ gainDb: 32 });
   assert.equal(node('.gain-knob').style.getPropertyValue('--gain-arc'), '270deg');
-  inputs.updateDsp({ ...snapshot, gateDb: -30 });
+  inputs.updateDsp({ ...snapshot, gateDb: -31, ack: gateId });
+  assert.equal(gate.value, '-31', 'a competing gate edit won the same server pass');
   assert.equal(gain.value, '32', 'older gate acknowledgment must not overwrite a gain edit');
-  inputs.updateDsp({ ...snapshot, gateDb: -30, gainDb: 32 });
+  inputs.updateDsp({ ...snapshot, gainDb: 8, ack: gainId });
+  assert.equal(gain.value, '8', 'a competing gain edit won the same server pass');
   inputs.updateDsp({ ...snapshot, gainDb: -9 });
   assert.equal(node('.gain-knob').style.getPropertyValue('--gain-arc'), '0deg');
 
@@ -94,21 +105,21 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   move('pointerdown', 100);
   assert.equal(gain.dataset.keyboard, undefined);
   move('pointermove', 70);
-  assert.deepEqual(calls.pop(), ['setInputDsp', { gainDb: 1 }]);
+  const dragId = expectEdit({ gainDb: 1 });
   move('pointercancel', 70);
   move('pointermove', 50);
   assert.equal(gain.value, '1');
-  inputs.updateDsp({ ...snapshot, gainDb: 1 });
+  inputs.updateDsp({ ...snapshot, gainDb: 1, ack: dragId });
 
   learn.dispatchEvent(new Event('click'));
-  assert.deepEqual(calls.pop(), ['setInputDsp', { learnNoise: true }]);
+  expectEdit({ learnNoise: true });
   inputs.updateDsp({ ...snapshot, learning: true });
   assert.equal(learn.getAttribute('aria-busy'), 'true');
   assert.equal(node('#input-dsp-status').textContent, 'inputSampling');
   learn.dispatchEvent(new Event('click'));
   assert.equal(calls.length, 0);
   learn.dispatchEvent(new Event('contextmenu'));
-  assert.deepEqual(calls.pop(), ['setInputDsp', { denoise: false }]);
+  expectEdit({ denoise: false });
   inputs.updateDsp(snapshot);
   learn.dispatchEvent(new Event('contextmenu'));
   assert.equal(calls.length, 0, 'cannot enable denoising without a profile');
@@ -116,13 +127,13 @@ test('input meter follows visibility, overlays a gate and controls gain and nois
   assert.equal(learn.getAttribute('aria-pressed'), 'true');
   assert.equal(node('#input-dsp-status').hidden, true);
   assert.equal(learn.dispatchEvent(new Event('contextmenu', { cancelable: true })), false);
-  assert.deepEqual(calls.pop(), ['setInputDsp', { denoise: false }]);
+  expectEdit({ denoise: false });
   inputs.updateDsp({ ...snapshot, hasNoiseProfile: true });
   assert.equal(learn.title, 'inputDenoiseOff');
   assert.equal(learn.getAttribute('aria-pressed'), 'false');
   assert.equal(learn.getAttribute('aria-busy'), 'false');
   learn.dispatchEvent(new Event('contextmenu'));
-  assert.deepEqual(calls.pop(), ['setInputDsp', { denoise: true }]);
+  expectEdit({ denoise: true });
   inputs.updateDsp({ ...snapshot, learnFailed: true });
   assert.equal(node('#input-dsp-status').textContent, 'inputRetry');
   inputs.updateDsp({ ...snapshot, saveFailed: true });

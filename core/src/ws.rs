@@ -323,6 +323,7 @@ struct Client {
     socket: ServerSocket,
     writable: bool,
     input_meter: bool,
+    dsp_ack: Option<u64>,
     input_revision: Option<u64>,
     pending: CommandReplies,
 }
@@ -361,6 +362,7 @@ impl Client {
             socket,
             writable,
             input_meter: false,
+            dsp_ack: None,
             input_revision: None,
             pending: CommandReplies::default(),
         })
@@ -384,6 +386,7 @@ fn service_client(
         pending,
         writable,
         input_meter,
+        dsp_ack,
         input_revision,
     } = client;
     while let Some(reply) = pending.front() {
@@ -443,8 +446,12 @@ fn service_client(
                     continue;
                 }
                 if message["type"] == "set_input_dsp" {
-                    if !dsp.apply(&message)
-                        && !keep_socket(socket.write(Message::Text(dsp.snapshot())))
+                    let changed = dsp.apply(&message);
+                    if let Some(id) = message["editId"].as_u64() {
+                        // Ordered per connection. A later writer can win this same pass.
+                        *dsp_ack = Some(id);
+                    } else if !changed
+                        && !keep_socket(socket.write(Message::Text(dsp.snapshot(None))))
                     {
                         return false;
                     }
@@ -668,13 +675,15 @@ fn run_standalone_server(
         if style_changed {
             broadcast(&mut clients, &styles.snapshot());
         }
-        if dsp.flush_changes() {
+        let changed = dsp.flush_changes();
+        if changed {
             *input_dsp.lock().unwrap() = dsp.settings();
-            let message = dsp.snapshot();
-            clients.retain_mut(|client| {
-                !client.writable || keep_socket(client.socket.send(Message::Text(message.clone())))
-            });
         }
+        clients.retain_mut(|client| {
+            let ack = client.dsp_ack.take();
+            !client.writable || (!changed && ack.is_none())
+                || keep_socket(client.socket.send(Message::Text(dsp.snapshot(ack))))
+        });
         if last_level.elapsed() >= Duration::from_millis(60) {
             last_level = Instant::now();
             let enabled = clients.iter().any(|client| client.input_meter);
@@ -910,31 +919,71 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
     }
 
-    #[test]
-    fn standalone_broadcasts_recognition_json() {
+    fn isolated_server() -> (WsHandle, std::net::SocketAddr, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let (tx, rx) = sync_channel(4);
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = stop.clone();
+        let handle = make_handle(tx);
+        let settings = handle.input_dsp.clone();
+        let peak = handle.input_peak.clone();
         let server = thread::spawn(move || {
             run_standalone_server(
                 listener,
                 "speech",
                 &rx,
-                &server_stop,
+                &AtomicBool::new(false),
                 None,
                 None,
-                &Mutex::default(),
-                &Mutex::default(),
+                &peak,
+                &settings,
                 StyleState::default(),
                 DspState::default(),
             )
         });
+        (handle, addr, server)
+    }
+
+    #[test]
+    fn input_dsp_ack_is_private_and_includes_unchanged_edits() {
+        let (handle, addr, server) = isolated_server();
+        let mut a = connect(addr);
+        let mut b = connect(addr);
+        let edit = |socket: &mut ServerSocket, id, gain, gate| {
+            let cmd = json!({"type":"set_input_dsp","editId":id,"gainDb":gain,"gateDb":gate});
+            socket.send(Message::Text(cmd.to_string())).unwrap();
+        };
+        edit(&mut a, 17, 7, -30);
+        edit(&mut b, 42, 8, -32);
+        for (socket, id) in [(&mut a, 17), (&mut b, 42)] {
+            let mut reply = receive(socket);
+            if reply["ack"].is_null() {
+                reply = receive(socket);
+            }
+            assert_eq!(reply["ack"], id);
+        }
+        edit(&mut b, 43, 10, -35);
+        for socket in [&mut a, &mut b] {
+            let mut reply = receive(socket);
+            if reply["gainDb"] != 10.0 {
+                assert!(reply["ack"].is_null());
+                reply = receive(socket);
+            }
+            assert_eq!(reply["gainDb"], 10.0);
+            assert_eq!(reply["gateDb"], -35.0);
+        }
+        edit(&mut a, 18, 10, -35);
+        assert_eq!(receive(&mut a)["ack"], 18);
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn standalone_broadcasts_recognition_json() {
+        let (handle, addr, server) = isolated_server();
 
         let mut client = connect(addr);
-        make_handle(tx).send(caption("测试语音"), None);
+        handle.send(caption("测试语音"), None);
 
         let value = receive(&mut client);
         assert_eq!(value["type"], "caption");
@@ -945,7 +994,7 @@ mod tests {
         assert_eq!(value["data"]["dur"], 456);
         assert!(value["data"]["at"].as_u64().unwrap() > 0);
 
-        stop.store(true, Ordering::SeqCst);
+        drop(handle);
         server.join().unwrap();
     }
 

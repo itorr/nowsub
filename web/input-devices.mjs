@@ -46,6 +46,15 @@ export function mountInputDevices(row, t, call) {
   let dsp = {};
   let drag;
   const pending = {};
+  let editId = Date.now();
+
+  function edit(patch) {
+    const id = ++editId;
+    for (const key of ['gateDb', 'gainDb']) {
+      if (key in patch) pending[key] = id;
+    }
+    void call('setInputDsp', { ...patch, editId: id });
+  }
 
   function showLevel(peak) {
     const decibels = Number.isFinite(peak) && peak > 0 ? 20 * Math.log10(Math.min(peak, 1)) : -Infinity;
@@ -88,12 +97,12 @@ export function mountInputDevices(row, t, call) {
   }
 
   learn.addEventListener('click', () => {
-    if (!learn.disabled && !dsp.learning) void call('setInputDsp', { learnNoise: true });
+    if (!learn.disabled && !dsp.learning) edit({ learnNoise: true });
   });
   learn.addEventListener('contextmenu', event => {
     event.preventDefault();
     if (!learn.disabled && (dsp.learning || dsp.hasNoiseProfile)) {
-      void call('setInputDsp', { denoise: !dsp.learning && !dsp.denoise });
+      edit({ denoise: !dsp.learning && !dsp.denoise });
     }
   });
 
@@ -101,8 +110,7 @@ export function mountInputDevices(row, t, call) {
     dsp = item;
     for (const [key, control] of [['gateDb', gate], ['gainDb', gain]]) {
       if (!Number.isFinite(item[key])) continue;
-      // Ignore earlier echoes while the slider or wheel has a newer local value.
-      if (key in pending && item[key] !== pending[key]) continue;
+      if (key in pending && !(item.ack >= pending[key])) continue;
       delete pending[key];
       control.value = String(item[key]);
     }
@@ -119,10 +127,9 @@ export function mountInputDevices(row, t, call) {
     control.addEventListener('input', () => {
       if (control.disabled) return;
       const value = Number(control.value);
-      if (!Number.isFinite(value) || pending[key] === value) return;
+      if (!Number.isFinite(value)) return;
       render();
-      pending[key] = value;
-      void call('setInputDsp', { [key]: value });
+      edit({ [key]: value });
     });
     control.addEventListener('wheel', event => {
       if (event.ctrlKey || event.deltaY === 0 || control.disabled) return;

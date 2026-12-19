@@ -205,9 +205,12 @@ impl DspState {
         snapshot["saveFailed"] = json!(self.save_failed);
     }
 
-    pub fn snapshot(&self) -> String {
+    pub fn snapshot(&self, ack: Option<u64>) -> String {
         let mut snapshot = json!({"type": "inputDsp"});
         self.attach(&mut snapshot);
+        if let Some(id) = ack {
+            snapshot["ack"] = json!(id);
+        }
         snapshot.to_string()
     }
 
@@ -490,7 +493,7 @@ mod tests {
         assert_eq!(saved.value.gate_db, -30.0);
         assert_eq!(saved.value.profile, state.value.profile);
         assert!(saved.value.denoise);
-        assert!(!saved.snapshot().contains("power"));
+        assert!(!saved.snapshot(None).contains("power"));
         assert!(saved.apply(&json!({"denoise":false})));
         saved.flush_changes();
         let mut restored = reload();
