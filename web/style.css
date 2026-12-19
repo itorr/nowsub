@@ -441,7 +441,7 @@ legend { padding: 0; color: var(--muted); font-size: 12px; }
 .input-activity input:disabled + .input-popup { display: none; }
 .input-meter-track .input-popup { transform: translateX(-50%); }
 .gain-knob .input-popup { right: -6px; }
-#input-dsp-status { left: 0; }
+#input-dsp-status { right: calc(100% + 12px); }
 #input-dsp-status, #input-gate-value { color: var(--gold); }
 #input-gain-value { color: var(--mint); }
 @media (max-width: 700px) {
