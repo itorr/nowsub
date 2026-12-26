@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sddl.h>
 #include <shlobj.h>
 #include <stdexcept>
@@ -149,6 +150,7 @@ DWORD session() {
     require(ProcessIdToSessionId(GetCurrentProcessId(), &id) != 0, "Cannot query login session");
     return id;
 }
+constexpr DWORD discovery_recheck_ms = 1000;
 fs::path directory() {
     PWSTR p = nullptr;
     require(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)),
@@ -160,6 +162,33 @@ fs::path directory() {
     root /= std::to_wstring(session());
     fs::create_directories(root);
     return root;
+}
+// Full-trust packaged publishers can have a private copy of LocalAppData.
+// Only inspect the Aud-IO registry for this Windows user and logon session.
+std::vector<fs::path> registry_directories(const fs::path &root) {
+    static std::mutex mutex;
+    static fs::path cached_root;
+    static std::vector<fs::path> directories;
+    static ULONGLONG checked_at = 0;
+    std::lock_guard lock(mutex);
+    const auto now = GetTickCount64();
+    if (cached_root != root || now - checked_at >= discovery_recheck_ms) {
+        const auto local = root.parent_path().parent_path().parent_path();
+        const auto relative = root.lexically_relative(local);
+        std::vector<fs::path> next{root};
+        std::error_code error;
+        for (fs::directory_iterator package(local / L"Packages", error), end;
+             !error && package != end; package.increment(error)) {
+            auto candidate = package->path() / L"LocalCache" / L"Local" / relative;
+            std::error_code status;
+            if (fs::is_directory(candidate, status))
+                next.push_back(std::move(candidate));
+        }
+        directories = std::move(next);
+        cached_root = root;
+        checked_at = now;
+    }
+    return directories;
 }
 struct Security {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -309,21 +338,39 @@ struct Mapping {
         configure(m->wire->header, d);
         return m;
     }
-    static std::unique_ptr<Mapping> open(const Descriptor &d, bool prepare = false) {
+    static std::unique_ptr<Mapping> open(const Descriptor &d, bool prepare = false,
+                                         Descriptor *discovered = nullptr) {
+        Handle handle(OpenFileMappingW(FILE_MAP_READ, FALSE, mapping_name(d).c_str()));
+        if (discovered && !handle.h)
+            return nullptr; // Normal for leftover files from terminated publishers.
+        require(handle.h != nullptr, "Source memory unavailable");
         auto m = std::make_unique<Mapping>();
-        m->handle = Handle(OpenFileMappingW(FILE_MAP_READ, FALSE, mapping_name(d).c_str()));
-        require(m->handle.h != nullptr, "Source memory unavailable");
+        m->handle = std::move(handle);
         m->wire =
             static_cast<Wire *>(MapViewOfFile(m->handle.h, FILE_MAP_READ, 0, 0, sizeof(Wire)));
         require(m->wire != nullptr, "Cannot map receiver memory");
+        MEMORY_BASIC_INFORMATION region{};
+        require(VirtualQuery(m->wire, &region, sizeof(region)) && region.State == MEM_COMMIT &&
+                    region.RegionSize >= sizeof(Header) && !(region.Protect & (PAGE_NOACCESS | PAGE_GUARD)),
+                "Source header unavailable");
         const auto &h = m->wire->header;
         aud_io_format format{};
         uint64_t generation = 0;
         require(h.signature == magic && h.protocol == 1 && h.bytes == sizeof(Wire) &&
                     h.frames == capacity && snapshot(h, format, generation) &&
-                    load(h.pid) == d.pid && load(h.process_birth) == d.process_birth &&
                     std::memcmp(h.name, d.source.name, 65) == 0,
                 "Incompatible source memory");
+        const auto pid = load(h.pid), created = load(h.process_birth);
+        require(pid && pid <= UINT32_MAX && created && load(h.generation) == generation &&
+                    load(h.alive) == 1, "Source changed during discovery");
+        if (discovered) {
+            // A package overlay can mask the current registration with an older
+            // file of the same name. Only the live mapping identifies its owner.
+            discovered->pid = static_cast<uint32_t>(pid);
+            discovered->process_birth = created;
+        } else {
+            require(pid == d.pid && created == d.process_birth, "Source owner changed");
+        }
         m->initial_head = load(h.head);
         m->initial_generation = generation;
         m->prepared = format;
@@ -355,27 +402,56 @@ bool read_descriptor(const fs::path &path, Descriptor &d) {
         !valid(d.source.format) || !std::memchr(d.source.name, 0, sizeof(d.source.name)) ||
         !valid_name(d.source.name))
         return false;
-    return path.filename().string() == file_name(d.source.name) + ".source";
+    const auto filename = file_name(d.source.name) + ".source";
+    return path.filename().native() == std::wstring(filename.begin(), filename.end());
 }
-std::vector<Descriptor> enumerate(const fs::path &root) {
-    std::vector<Descriptor> out;
-    for (const auto &entry : fs::directory_iterator(root)) {
-        if (entry.path().extension() != L".source")
-            continue;
-        Descriptor d{};
-        if (!read_descriptor(entry.path(), d))
-            continue;
-        try {
-            auto p = process(d);
-            auto m = Mapping::open(d);
-            d.source.format = m->prepared;
-            d.source.generation = m->initial_generation;
-            out.push_back(d);
-        } catch (...) {
+bool read_live_descriptor(const fs::path &path, Descriptor &d) {
+    if (!read_descriptor(path, d))
+        return false;
+    try {
+        auto mapping = Mapping::open(d, false, &d);
+        if (!mapping)
+            return false;
+        auto publisher = process(d);
+        d.source.format = mapping->prepared;
+        d.source.generation = mapping->initial_generation;
+        return true;
+    } catch (...) {
+        return false;  // The sender may exit or change format during discovery.
+    }
+}
+std::optional<Descriptor> find_source(const fs::path &root, const char *name) {
+    const auto filename = file_name(name) + ".source";
+    for (const auto &directory : registry_directories(root)) {
+        Descriptor descriptor{};
+        if (read_live_descriptor(directory / filename, descriptor))
+            return descriptor;
+    }
+    return std::nullopt;
+}
+struct DiscoveredSource {
+    Descriptor descriptor;
+    fs::path directory;
+};
+std::vector<DiscoveredSource> enumerate(const fs::path &root) {
+    std::vector<DiscoveredSource> out;
+    for (const auto &directory : registry_directories(root)) {
+        std::error_code error;
+        for (fs::directory_iterator entry(directory, error), end;
+             !error && entry != end; entry.increment(error)) {
+            if (entry->path().extension() != L".source")
+                continue;
+            Descriptor descriptor{};
+            if (read_live_descriptor(entry->path(), descriptor) &&
+                std::none_of(out.begin(), out.end(), [&](const auto &source) {
+                    return std::strcmp(source.descriptor.source.name, descriptor.source.name) == 0;
+                })) {
+                out.push_back({descriptor, directory});
+            }
         }
     }
-    std::sort(out.begin(), out.end(), [](const Descriptor &a, const Descriptor &b) {
-        return std::strcmp(a.source.name, b.source.name) < 0;
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) {
+        return std::strcmp(a.descriptor.source.name, b.descriptor.source.name) < 0;
     });
     return out;
 }
@@ -430,17 +506,32 @@ fs::path alias_path(const fs::path &root, const Descriptor &d) {
 bool valid_alias(const char *alias) {
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, alias, -1, nullptr, 0) > 0;
 }
+// A process-specific path cannot be shadowed by a previous publisher's alias.
+// Keep the original path for existing clients. Only control operations write it.
+fs::path session_alias_path(const fs::path &root, const Descriptor &d) {
+    return root / (file_name(d.source.name) + "." + std::to_string(d.process_birth) +
+                   "." + std::to_string(d.pid) + ".alias");
+}
 void publish_alias(const fs::path &root, const Descriptor &d, const char *alias) {
     AliasRecord record{};
     record.process_birth = d.process_birth;
     record.pid = d.pid;
     std::memcpy(record.alias, alias, std::strlen(alias) + 1);
-    publish_record(alias_path(root, d), &record, offsetof(AliasRecord, alias) + sizeof(record.alias));
+    constexpr DWORD bytes = offsetof(AliasRecord, alias) + sizeof(record.alias);
+    publish_record(alias_path(root, d), &record, bytes);
+    const auto path = session_alias_path(root, d);
+    if (!*alias) {
+        DeleteFileW(path.c_str());
+    } else {
+        try {
+            publish_record(path, &record, bytes);
+        } catch (...) {
+            DeleteFileW(path.c_str()); // Never retain the previous display name.
+        }
+    }
 }
-aud_io_source_alias read_alias(const fs::path &root, const Descriptor &d) {
-    aud_io_source_alias result{};
-    std::memcpy(result.name, d.source.name, sizeof(result.name));
-    Handle f(CreateFileW(alias_path(root, d).c_str(), GENERIC_READ,
+bool read_alias_file(const fs::path &path, const Descriptor &d, aud_io_source_alias &result) {
+    Handle f(CreateFileW(path.c_str(), GENERIC_READ,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                          OPEN_EXISTING, 0, nullptr));
     AliasRecord record{};
@@ -450,8 +541,23 @@ aud_io_source_alias read_alias(const fs::path &root, const Descriptor &d) {
     if (f.h && GetFileSizeEx(f.h, &size) && size.QuadPart == bytes &&
         ReadFile(f.h, &record, bytes, &n, nullptr) && n == bytes &&
         record.process_birth == d.process_birth && record.pid == d.pid &&
-        std::memchr(record.alias, 0, sizeof(record.alias)) && valid_alias(record.alias))
+        std::memchr(record.alias, 0, sizeof(record.alias)) && valid_alias(record.alias)) {
         std::memcpy(result.alias, record.alias, std::strlen(record.alias) + 1);
+        return true;
+    }
+    return false;
+}
+aud_io_source_alias read_alias(const fs::path &root, const DiscoveredSource &source) {
+    const auto &d = source.descriptor;
+    aud_io_source_alias result{};
+    std::memcpy(result.name, d.source.name, sizeof(result.name));
+    if (read_alias_file(alias_path(source.directory, d), d, result))
+        return result;
+    for (const auto &dir : registry_directories(root)) {
+        if ((dir != source.directory && read_alias_file(alias_path(dir, d), d, result)) ||
+            read_alias_file(session_alias_path(dir, d), d, result))
+            break;
+    }
     return result;
 }
 // Reserve display names across processes without registering any receivers.
@@ -514,6 +620,17 @@ struct DirectoryWatch {
         }
     }
 };
+// Notifications provide the fast path. A missed notification or a transient
+// directory error must not leave a running receiver on an old snapshot.
+void ensure_directory_watch(std::unique_ptr<DirectoryWatch> &watch, const fs::path &root) {
+    if (watch)
+        return;
+    try {
+        watch = std::make_unique<DirectoryWatch>(root);
+    } catch (...) {
+        // The inventory can still be read while the watch is unavailable.
+    }
+}
 struct Pin {
     std::atomic<Mapping *> &hazard;
     Mapping *value = nullptr;
@@ -630,6 +747,7 @@ struct aud_io_sender {
             impl::store(mapping->wire->header.alive, 0);
             DeleteFileW((root / (impl::file_name(descriptor.source.name) + ".source")).c_str());
             DeleteFileW(impl::alias_path(root, descriptor).c_str());
+            DeleteFileW(impl::session_alias_path(root, descriptor).c_str());
         }
     }
 };
@@ -653,13 +771,7 @@ struct aud_io_receiver {
     double cursor = 0;
     bool primed = false;
     void refresh() {
-        auto all = impl::enumerate(root);
-        const impl::Descriptor *found = nullptr;
-        for (auto &d : all)
-            if (selector == d.source.name) {
-                found = &d;
-                break;
-            }
+        const auto found = impl::find_source(root, selector.c_str());
         if (found && owned && selected.generation == found->source.generation &&
             std::strcmp(selected.name, found->source.name) == 0) {
             selected = found->source;
@@ -703,10 +815,13 @@ struct aud_io_receiver {
         collect();
     }
     void run() noexcept {
-        try {
-            for (;;) {
-                HANDLE handles[4] = {stop.h, watch->event.h, changed.h, nullptr};
-                DWORD count = 3;
+        for (;;) {
+            try {
+                impl::ensure_directory_watch(watch, root);
+                HANDLE handles[4] = {stop.h, changed.h, nullptr, nullptr};
+                DWORD count = 2;
+                if (watch)
+                    handles[count++] = watch->event.h;
                 impl::Handle process_copy;
                 {
                     std::lock_guard lock(mutex);
@@ -720,19 +835,20 @@ struct aud_io_receiver {
                         handles[count++] = process_copy.h;
                     }
                 }
-                DWORD result = WaitForMultipleObjects(count, handles, FALSE, INFINITE);
+                DWORD result = WaitForMultipleObjects(count, handles, FALSE, impl::discovery_recheck_ms);
                 if (result == WAIT_OBJECT_0)
                     break;
-                if (result == WAIT_OBJECT_0 + 1)
+                if (watch && result == WAIT_OBJECT_0 + 2)
                     watch->next();
                 if (result == WAIT_FAILED)
                     throw std::runtime_error("Receiver discovery wait failed");
                 std::lock_guard lock(mutex);
                 refresh();
+            } catch (...) {
+                watch.reset();
+                if (WaitForSingleObject(stop.h, impl::discovery_recheck_ms) == WAIT_OBJECT_0)
+                    break;
             }
-        } catch (...) {
-            std::lock_guard lock(mutex);
-            replace(nullptr, {});
         }
     }
     ~aud_io_receiver() {
@@ -768,26 +884,29 @@ struct aud_io_watch {
     aud_io_aliases_changed alias_callback = nullptr;
     void *user = nullptr;
     void run() noexcept {
-        try {
-            std::vector<std::unique_ptr<impl::ProcessWait>> waits;
-            std::vector<aud_io_source> previous;
-            std::vector<aud_io_source_alias> previous_aliases;
-            bool first = true;
-            for (;;) {
+        std::vector<std::unique_ptr<impl::ProcessWait>> waits;
+        std::vector<aud_io_source> previous;
+        std::vector<aud_io_source_alias> previous_aliases;
+        bool first = true;
+        for (;;) {
+            try {
+                impl::ensure_directory_watch(directory_watch, root);
                 auto sources = impl::enumerate(root);
                 std::vector<aud_io_source> snapshot;
                 std::vector<aud_io_source_alias> aliases;
                 waits.clear();
                 ResetEvent(exit_event.h);
-                for (auto &d : sources) {
+                for (const auto &source : sources) {
+                    const auto &d = source.descriptor;
                     if (callback)
                         snapshot.push_back(d.source);
                     else
-                        aliases.push_back(impl::read_alias(root, d));
+                        aliases.push_back(impl::read_alias(root, source));
                     try {
                         waits.push_back(std::make_unique<impl::ProcessWait>(d, exit_event.h));
                     } catch (...) {
-                        SetEvent(exit_event.h);
+                        // The source can exit between enumeration and registration.
+                        // The next reconciliation will remove it.
                     }
                 }
                 bool differs = first || snapshot.size() != previous.size() ||
@@ -805,16 +924,20 @@ struct aud_io_watch {
                     previous_aliases = std::move(aliases);
                 }
                 first = false;
-                HANDLE handles[] = {stop.h, directory_watch->event.h, exit_event.h};
-                DWORD result = WaitForMultipleObjects(3, handles, FALSE, INFINITE);
+                HANDLE handles[] = {stop.h, exit_event.h, directory_watch ? directory_watch->event.h : nullptr};
+                DWORD result = WaitForMultipleObjects(directory_watch ? 3 : 2, handles, FALSE,
+                                                      impl::discovery_recheck_ms);
                 if (result == WAIT_OBJECT_0)
                     break;
-                if (result == WAIT_OBJECT_0 + 1)
+                if (directory_watch && result == WAIT_OBJECT_0 + 2)
                     directory_watch->next();
                 if (result == WAIT_FAILED)
+                    throw std::runtime_error("Source discovery wait failed");
+            } catch (...) {
+                directory_watch.reset();
+                if (WaitForSingleObject(stop.h, impl::discovery_recheck_ms) == WAIT_OBJECT_0)
                     break;
             }
-        } catch (...) { /* Discovery errors do not cross worker boundary. Re-open to retry. */
         }
     }
     ~aud_io_watch() {
@@ -838,7 +961,7 @@ int aud_io_list_sources(aud_io_source **sources, uint32_t *count) {
         auto list = impl::enumerate(impl::directory());
         auto data = std::make_unique<aud_io_source[]>(list.size());
         for (size_t i = 0; i < list.size(); ++i)
-            data[i] = list[i].source;
+            data[i] = list[i].descriptor.source;
         *count = uint32_t(list.size());
         *sources = data.release();
     });
@@ -850,19 +973,9 @@ int aud_io_get_source(const char *name, aud_io_source *out) {
     *out = {};
     bool found = false;
     int status = impl::control([&] {
-        impl::Descriptor descriptor{};
-        if (!impl::read_descriptor(impl::directory() / (impl::file_name(name) + ".source"),
-                                   descriptor))
-            return;
-        try {
-            auto process = impl::process(descriptor);
-            auto mapping = impl::Mapping::open(descriptor);
-            *out = descriptor.source;
-            out->format = mapping->prepared;
-            out->generation = mapping->initial_generation;
+        if (const auto descriptor = impl::find_source(impl::directory(), name)) {
+            *out = descriptor->source;
             found = true;
-        } catch (...) {
-            // A process can disappear between reading its descriptor and opening it.
         }
     });
     return status != AUD_IO_OK ? status : found ? AUD_IO_OK : AUD_IO_NOT_FOUND;
@@ -966,7 +1079,7 @@ int aud_io_receiver_open(const char *selector, const aud_io_format *output, aud_
         r->native = output == nullptr;
         if (output)
             r->output = *output;
-        r->watch = std::make_unique<impl::DirectoryWatch>(r->root);
+        impl::ensure_directory_watch(r->watch, r->root);
         r->stop = impl::Handle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         r->changed = impl::Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         impl::require(r->stop.h && r->changed.h, "Cannot create receiver control events");
@@ -1132,7 +1245,6 @@ static int open_watch(aud_io_sources_changed callback, aud_io_aliases_changed al
         w->callback = callback;
         w->alias_callback = alias_callback;
         w->user = user;
-        w->directory_watch = std::make_unique<impl::DirectoryWatch>(w->root);
         w->stop = impl::Handle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         w->exit_event = impl::Handle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         impl::require(w->stop.h && w->exit_event.h, "Cannot create discovery control events");

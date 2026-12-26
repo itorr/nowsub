@@ -5,7 +5,7 @@ NowSub！的初始实现来自同一作者的实时字幕和本地识别桥。No
 - [sherpa-onnx 1.13.2](https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.2/LICENSE) 提供 VAD、重采样及 SenseVoice 推理绑定。其静态包还含 [ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)、[Kaldi](https://github.com/kaldi-asr/kaldi/blob/master/COPYING) 等第三方代码，分发二进制时应一并附上原生依赖的许可与声明。
 - [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) 的 ONNX 模型资源沿用下载包中的说明，该资源指向 [FunASR 模型许可说明](https://github.com/modelscope/FunASR#license)。
 - [Silero VAD](https://github.com/snakers4/silero-vad/blob/master/LICENSE) 的模型许可及版权声明见上游仓库。
-- [Aud-IO](https://github.com/audcore/aud-io/tree/9a824ba03b43110b3a7f616e9ca278cb0f96cdac) SDK 使用 MIT 许可，完整声明随 Aud-IO 输入模块打包。
+- [Aud-IO](https://github.com/audcore/aud-io) SDK 使用 MIT 许可，完整声明随 Aud-IO 输入模块打包。
 - [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk) 的接口代码采用 MIT 许可，许可全文随 NowSub！ VST3 包附带。
 - [Spout2](https://github.com/leadedge/Spout2/tree/39ad8b1e14a30926bb00d9d9edf7c152976753b1) 的 DirectX 11 SDK 采用 BSD-2-Clause 许可，Copyright (c) 2014–2025 Lynn Jarvis。SDK 内的像素转换代码源自 [ANGLE](https://chromium.googlesource.com/angle/angle/+/main/LICENSE)，Copyright (c) 2002–2010 The ANGLE Project Authors。两份许可全文均随桌面版打包。本地修订让共享内存锁在收到 `WAIT_ABANDONED` 时仍按已取得所有权处理。
 - 粤语翻译按需获取 [llama.cpp 的 Windows CPU 版](https://github.com/ggml-org/llama.cpp/releases/tag/b12843)，引擎采用 [MIT 许可](https://github.com/ggml-org/llama.cpp/blob/b12843/LICENSE)，随引擎保留 [OpenMP 许可](https://github.com/llvm/llvm-project/blob/main/openmp/LICENSE.TXT)。
